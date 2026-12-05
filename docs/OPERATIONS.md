@@ -41,3 +41,7 @@ Choose a model from that connection in **Profiles**. The discovered context limi
 Open a saved OpenAI-compatible connection in **Providers** to see its catalog source and model limits. **Refresh models** reloads DeepSeek's catalog or the Z.ai preset. A failed refresh shows the reason and keeps the last successful catalog and its timestamp. Models that disappear from a live catalog stay available to saved profiles with a warning. For manually entered models, you can enter or clear token limits in the same panel.
 
 **Test model** sends a small inference request for the selected saved model, which may count toward provider usage. Its result is recorded separately from catalog refresh. Profiles show advertised limits alongside the configured token budgets.
+
+## Usage estimates
+
+**Settings → Usage** and the conversation inspector show USD estimates for new calls to Anthropic, DeepSeek, and the Z.ai Standard API. Estimates use reported input, output, and cache tokens. Anthropic includes model-specific rates and Haiku 5.5's long-context tier. DeepSeek uses the published peak or off-peak rate at the request time. [Anthropic pricing](https://platform.claude.com/docs/en/about-claude/pricing) · [DeepSeek pricing](https://api-docs.deepseek.com/quick_start/pricing/) · [Z.ai pricing](https://docs.z.ai/guides/overview/pricing)

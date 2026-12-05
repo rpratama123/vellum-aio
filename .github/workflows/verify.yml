@@ -28,7 +28,9 @@ jobs:
             src/providers/inference/__tests__/model-discovery.test.ts \
             src/providers/inference/__tests__/adapter-factory-openai-compatible.test.ts \
             src/runtime/routes/__tests__/inference-provider-connection-routes.test.ts \
-            src/__tests__/llm-context-resolution.test.ts
+            src/__tests__/llm-context-resolution.test.ts \
+            src/__tests__/llm-catalog-parity.test.ts \
+            src/__tests__/pricing.test.ts
           do
             docker run --rm --network none --workdir /opt/vellum/assistant \
               --env HOME=/tmp --entrypoint bun vellum-aio:verify test "$file"

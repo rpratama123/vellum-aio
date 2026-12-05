@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
     inputs:
       release:
-        description: New candidate tag (0.12.7-aio.1) or existing dated Git tag (20261205)
+        description: New candidate tag (0.12.7-aio.1) or existing dated Git tag (20261205 or 20261205-1)
         type: string
         required: true
 permissions:
@@ -24,10 +24,10 @@ jobs:
         run: |
           if [[ "$RELEASE_TAG" =~ ^0\.12\.7-aio\.[1-9][0-9]*$ ]]; then
             printf 'ref=%s\n' "$GITHUB_SHA" >> "$GITHUB_OUTPUT"
-          elif [[ "$RELEASE_TAG" =~ ^[0-9]{8}$ ]]; then
+          elif [[ "$RELEASE_TAG" =~ ^[0-9]{8}(-[1-9][0-9]*)?$ ]]; then
             printf 'ref=refs/tags/%s\n' "$RELEASE_TAG" >> "$GITHUB_OUTPUT"
           else
-            echo 'Use a 0.12.7-aio.N candidate tag or a YYYYMMDD Git tag.' >&2
+            echo 'Use a 0.12.7-aio.N candidate tag or a YYYYMMDD or YYYYMMDD-N Git tag.' >&2
             exit 1
           fi
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd

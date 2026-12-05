@@ -32,6 +32,10 @@ if mode == "default":
     pick("OpenRouter")
     child.expect_exact("Model ID")
     child.sendline("openai/gpt-5-mini")
+elif mode == "anthropic":
+    pick("Anthropic")
+    child.expect_exact("Model ID")
+    child.sendline("claude-haiku-5-5")
 elif mode == "deepseek":
     pick("DeepSeek (live catalog)")
 elif mode == "zai":
@@ -50,7 +54,7 @@ if mode == "deepseek":
     child.expect_exact("Retry key")
     child.sendline(fake_key)
     child.expect_exact("Choose a model from your DeepSeek catalog")
-    pick("DeepSeek Fixture Pro (deepseek-fixture-pro)")
+    pick("DeepSeek V4 Pro (deepseek-v4-pro)")
 elif mode == "zai":
     child.expect_exact("Choose a model from the published Z.ai preset")
     pick("GLM-5.3 (glm-5.3)")

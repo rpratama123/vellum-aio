@@ -1,0 +1,1292 @@
+diff --git a/assistant/src/__tests__/pricing.test.ts b/assistant/src/__tests__/pricing.test.ts
+index 9d7ff175ad86e9b94bfabe0eecaa75d6a58e212c..1f056c0199f47a29ebe12f9c6701bcceedda580f 100644
+--- a/assistant/src/__tests__/pricing.test.ts
++++ b/assistant/src/__tests__/pricing.test.ts
+@@ -1129,3 +1129,74 @@ describe("usesAnthropicPricingRules", () => {
+     expect(usesAnthropicPricingRules("gemini", "gemini-2.5-pro")).toBe(false);
+   });
+ });
++
++describe("current Anthropic and first-party API pricing", () => {
++  const usage: PricingUsage = {
++    directInputTokens: 200,
++    outputTokens: 100,
++    cacheCreationInputTokens: 0,
++    cacheReadInputTokens: 800,
++    anthropicCacheCreation: null,
++  };
++
++  test("Fable 5.2 uses the current fast-mode rates with cache hits", () => {
++    const result = resolvePricingForUsage("anthropic", "claude-fable-5-2", {
++      ...usage,
++      speed: "fast",
++    });
++    expect(result.estimatedCostUsd).toBeCloseTo(0.01152, 10);
++  });
++
++  test("Sonnet 5.5 uses its published discounted cache reads", () => {
++    const result = resolvePricingForUsage("anthropic", "claude-sonnet-5-5", usage);
++    expect(result.estimatedCostUsd).toBeCloseTo(0.00148, 10);
++  });
++
++  test("Haiku 5.5 prices requests above 100K input tokens at the higher tier", () => {
++    const short = resolvePricingForUsage("anthropic", "claude-haiku-5-5", {
++      ...usage,
++      directInputTokens: 99_200,
++    });
++    const long = resolvePricingForUsage("anthropic", "claude-haiku-5-5", {
++      ...usage,
++      directInputTokens: 99_201,
++    });
++    expect(short.estimatedCostUsd).toBeCloseTo(0.009978, 10);
++    expect(long.estimatedCostUsd).toBeCloseTo(0.0498905, 10);
++  });
++
++  test.each([
++    ["2026-12-04T01:00:00Z", 0.0006952],
++    ["2026-12-04T04:00:00Z", 0.0003476],
++    ["2026-12-04T06:00:00Z", 0.0006952],
++    ["2026-12-04T10:00:00Z", 0.0003476],
++    ["2026-12-05T02:00:00Z", 0.0003476],
++    ["2027-02-05T02:00:00Z", 0.0003476],
++  ])("prices DeepSeek V4 Pro at the rate for %s", (timestamp, cost) => {
++    const result = resolvePricingForUsage("deepseek", "deepseek-v4-pro", {
++      ...usage,
++      requestTimeMs: Date.parse(timestamp),
++    });
++    expect(result.pricingStatus).toBe("priced");
++    expect(result.estimatedCostUsd).toBeCloseTo(cost, 10);
++  });
++
++  test("uses first-party GLM rates only on the Z.ai provider", () => {
++    const zai = resolvePricingForUsage("zai", "glm-5.3", usage);
++    expect(zai.estimatedCostUsd).toBeCloseTo(0.000928, 10);
++    const proxy = resolvePricingForUsage("openai-compatible", "glm-5.3", usage);
++    expect(proxy.pricingStatus).toBe("unpriced");
++  });
++
++  test("keeps existing custom endpoint pricing overrides for first-party connections", () => {
++    const result = resolvePricingForUsageWithOverrides("zai", "glm-5.3", usage, [
++      {
++        provider: "openai-compatible",
++        modelPattern: "glm-5.3",
++        inputPer1M: 10,
++        outputPer1M: 10,
++      },
++    ]);
++    expect(result.estimatedCostUsd).toBeCloseTo(0.011, 10);
++  });
++});
+diff --git a/assistant/src/daemon/conversation-agent-loop-handlers.ts b/assistant/src/daemon/conversation-agent-loop-handlers.ts
+index 72fef80fa5d35fe3bd00882704b8d79ab3f9f85a..d6f12aa69ec2768410915e193503d1ec8558f23c 100644
+--- a/assistant/src/daemon/conversation-agent-loop-handlers.ts
++++ b/assistant/src/daemon/conversation-agent-loop-handlers.ts
+@@ -300,6 +300,8 @@ export interface EventHandlerState {
+   exchangeCacheCreationInputTokens: number;
+   exchangeCacheReadInputTokens: number;
+   exchangeOutputTokens: number;
++  /** Sum of per-call estimates, since each call can have its own pricing tier. */
++  exchangeEstimatedCostUsd: number | null;
+   /** Input tokens from the most recent LLM API call (overwritten, not accumulated). */
+   lastCallInputTokens: number;
+   /** Number of actual LLM API calls within this exchange. */
+@@ -717,6 +719,7 @@ export function createEventHandlerState(): EventHandlerState {
+     exchangeCacheCreationInputTokens: 0,
+     exchangeCacheReadInputTokens: 0,
+     exchangeOutputTokens: 0,
++    exchangeEstimatedCostUsd: null,
+     lastCallInputTokens: 0,
+     exchangeLlmCallCount: 0,
+     exchangeRawResponses: [],
+@@ -3548,17 +3551,17 @@ function handleUsage(
+     event.model,
+     pricingUsage,
+   );
+-  const estimatedCost =
+-    pricing.pricingStatus === "priced" && pricing.estimatedCostUsd != null
+-      ? pricing.estimatedCostUsd
+-      : 0;
++  if (pricing.estimatedCostUsd != null) {
++    state.exchangeEstimatedCostUsd =
++      (state.exchangeEstimatedCostUsd ?? 0) + pricing.estimatedCostUsd;
++  }
+ 
+   deps.onEvent({
+     type: "usage_progress",
+     conversationId: deps.ctx.conversationId,
+     inputTokens: event.inputTokens,
+     outputTokens: event.outputTokens,
+-    estimatedCost,
++    estimatedCost: pricing.estimatedCostUsd ?? 0,
+     model: event.model,
+   });
+ }
+diff --git a/assistant/src/daemon/conversation-agent-loop.ts b/assistant/src/daemon/conversation-agent-loop.ts
+index 1ed5552ab64984bac3d9a042f5acee2cdf66e9b6..22979eec82b3bddbeb9a7c1231fac1b49e573a94 100644
+--- a/assistant/src/daemon/conversation-agent-loop.ts
++++ b/assistant/src/daemon/conversation-agent-loop.ts
+@@ -2191,6 +2191,7 @@ export async function runAgentLoopImpl(
+             : {}),
+       },
+       turnCronRunId,
++      state.exchangeEstimatedCostUsd,
+     );
+ 
+     // Generation is over for every outcome below (reply, hand-off, or
+@@ -2657,6 +2658,7 @@ function emitUsage(
+     forceOverrideProfile?: boolean;
+   },
+   cronRunId: string | null = null,
++  estimatedCostUsd?: number | null,
+ ): void {
+   recordUsage(
+     {
+@@ -2677,6 +2679,12 @@ function emitUsage(
+     contextWindow,
+     attribution,
+     cronRunId,
++    estimatedCostUsd === undefined
++      ? undefined
++      : {
++          estimatedCostUsd,
++          pricingStatus: estimatedCostUsd === null ? "unpriced" : "priced",
++        },
+   );
+ }
+ 
+diff --git a/assistant/src/daemon/conversation-usage.ts b/assistant/src/daemon/conversation-usage.ts
+index feb6354e5bfd89b2d1c76b8469b4c65f309936f9..c0b7575e38f2f06836794e2a6986e6d7a9b519e3 100644
+--- a/assistant/src/daemon/conversation-usage.ts
++++ b/assistant/src/daemon/conversation-usage.ts
+@@ -1,22 +1,19 @@
+ import type { AssistantEvent } from "../api/index.js";
+-import { getConfig } from "../config/loader.js";
+ import { updateConversationUsage } from "../persistence/conversation-crud.js";
+ import { recordUsageEvent } from "../persistence/llm-usage-store.js";
+ import type { UsageActor } from "../usage/actors.js";
+ import { resolveUsageAttribution } from "../usage/attribution.js";
+-import { extractRawUsage } from "../usage/pricing.js";
++import {
++  buildPricingUsage,
++  extractRawUsage,
++  resolveStructuredPricing,
++} from "../usage/pricing.js";
+ import type {
+-  AnthropicCacheCreationTokenDetails,
+   PricingResult,
+-  PricingUsage,
+   UsageAttributionInput,
+   UsageAttributionSnapshot,
+ } from "../usage/types.js";
+ import { getLogger } from "../util/logger.js";
+-import {
+-  resolvePricingForUsageWithOverrides,
+-  usesAnthropicPricingRules,
+-} from "../util/pricing.js";
+ import {
+   isRetryableSqliteError,
+   withSqliteRetry,
+@@ -38,108 +35,6 @@ function normalizeTokenCount(value: number | null | undefined): number {
+   return Math.max(value, 0);
+ }
+ 
+-function asRecord(value: unknown): Record<string, unknown> | null {
+-  if (typeof value !== "object" || value == null) {
+-    return null;
+-  }
+-  return value as Record<string, unknown>;
+-}
+-
+-function extractAnthropicCacheCreationFromResponse(
+-  response: unknown,
+-): AnthropicCacheCreationTokenDetails | null {
+-  const rawResponse = asRecord(response);
+-  const usage = asRecord(rawResponse?.usage);
+-  const cacheCreation = asRecord(usage?.cache_creation);
+-  if (!cacheCreation) {
+-    return null;
+-  }
+-
+-  return {
+-    ephemeral_5m_input_tokens: normalizeTokenCount(
+-      cacheCreation.ephemeral_5m_input_tokens as number | null | undefined,
+-    ),
+-    ephemeral_1h_input_tokens: normalizeTokenCount(
+-      cacheCreation.ephemeral_1h_input_tokens as number | null | undefined,
+-    ),
+-  };
+-}
+-
+-function extractAnthropicCacheCreation(
+-  rawResponse: unknown,
+-): AnthropicCacheCreationTokenDetails | null {
+-  const responses = Array.isArray(rawResponse) ? rawResponse : [rawResponse];
+-  let foundDetails = false;
+-  let ephemeral5mInputTokens = 0;
+-  let ephemeral1hInputTokens = 0;
+-
+-  for (const response of responses) {
+-    const details = extractAnthropicCacheCreationFromResponse(response);
+-    if (!details) {
+-      continue;
+-    }
+-    foundDetails = true;
+-    ephemeral5mInputTokens += normalizeTokenCount(
+-      details.ephemeral_5m_input_tokens,
+-    );
+-    ephemeral1hInputTokens += normalizeTokenCount(
+-      details.ephemeral_1h_input_tokens,
+-    );
+-  }
+-
+-  if (!foundDetails) {
+-    return null;
+-  }
+-
+-  return {
+-    ephemeral_5m_input_tokens: ephemeral5mInputTokens,
+-    ephemeral_1h_input_tokens: ephemeral1hInputTokens,
+-  };
+-}
+-
+-/**
+- * Extract the speed indicator from Anthropic fast mode API responses.
+- * The API returns `usage.speed: "fast" | "standard"` when using the
+- * fast-mode beta. For multi-response arrays, returns "fast" if any
+- * response used fast mode.
+- */
+-function extractAnthropicSpeed(
+-  rawResponse: unknown,
+-): "fast" | "standard" | null {
+-  const responses = Array.isArray(rawResponse) ? rawResponse : [rawResponse];
+-  let foundStandard = false;
+-  for (const response of responses) {
+-    const rec = asRecord(response);
+-    const usage = asRecord(rec?.usage);
+-    if (usage?.speed === "fast") {
+-      return "fast";
+-    }
+-    if (usage?.speed === "standard") {
+-      foundStandard = true;
+-    }
+-  }
+-  return foundStandard ? "standard" : null;
+-}
+-
+-function resolveStructuredPricing(
+-  providerName: string,
+-  model: string,
+-  usage: PricingUsage,
+-): PricingResult {
+-  try {
+-    const config = getConfig();
+-    return resolvePricingForUsageWithOverrides(
+-      providerName,
+-      model,
+-      usage,
+-      config.llm.pricingOverrides,
+-    );
+-  } catch (err) {
+-    log.warn({ err, model, providerName }, "Failed to resolve usage pricing");
+-    return { estimatedCostUsd: null, pricingStatus: "unpriced" };
+-  }
+-}
+-
+ function isUsageAttributionSnapshot(
+   attribution:
+     | UsageAttributionInput
+@@ -262,39 +157,28 @@ export function recordUsage(
+   contextWindow?: { tokens: number; maxTokens: number },
+   attribution?: UsageAttributionInput | UsageAttributionSnapshot | null,
+   cronRunId: string | null = null,
++  callPricing?: PricingResult,
+ ): void {
+   if (inputTokens <= 0 && outputTokens <= 0) {
+     return;
+   }
+ 
+-  const normalizedCacheCreationInputTokens = normalizeTokenCount(
++  const pricingUsage = buildPricingUsage({
++    providerName: ctx.providerName,
++    model,
++    inputTokens,
++    outputTokens,
+     cacheCreationInputTokens,
+-  );
+-  const normalizedCacheReadInputTokens =
+-    normalizeTokenCount(cacheReadInputTokens);
+-  const directInputTokens = Math.max(
+-    normalizeTokenCount(inputTokens) -
+-      normalizedCacheCreationInputTokens -
+-      normalizedCacheReadInputTokens,
+-    0,
+-  );
+-
+-  const useAnthropicRules = usesAnthropicPricingRules(ctx.providerName, model);
+-  const pricingUsage: PricingUsage = {
++    cacheReadInputTokens,
++    rawResponse,
++  });
++  const {
+     directInputTokens,
+-    outputTokens,
+     cacheCreationInputTokens: normalizedCacheCreationInputTokens,
+     cacheReadInputTokens: normalizedCacheReadInputTokens,
+-    anthropicCacheCreation: useAnthropicRules
+-      ? extractAnthropicCacheCreation(rawResponse)
+-      : null,
+-    speed: useAnthropicRules ? extractAnthropicSpeed(rawResponse) : null,
+-  };
+-  const pricing = resolveStructuredPricing(
+-    ctx.providerName,
+-    model,
+-    pricingUsage,
+-  );
++  } = pricingUsage;
++  const pricing =
++    callPricing ?? resolveStructuredPricing(ctx.providerName, model, pricingUsage);
+   const estimatedCost =
+     pricing.pricingStatus === "priced" && pricing.estimatedCostUsd != null
+       ? pricing.estimatedCostUsd
+diff --git a/assistant/src/providers/anthropic/client.ts b/assistant/src/providers/anthropic/client.ts
+index 3863621b84ccb832e2a7a6d4017b2ff2bf89da12..d7b4230077c56f98faf98bad591983a5ff5f5d9f 100644
+--- a/assistant/src/providers/anthropic/client.ts
++++ b/assistant/src/providers/anthropic/client.ts
+@@ -17,7 +17,7 @@ import {
+ } from "../content-block-size.js";
+ import { fileBlockToProviderText } from "../file-block-text.js";
+ import { base64Source, resolveMediaReferences } from "../media-resolve.js";
+-import { isEffortSupported } from "../model-catalog.js";
++import { isEffortSupported, isLegacyHaikuModel } from "../model-catalog.js";
+ import {
+   couldBePlaceholderSentinelPrefix,
+   isPlaceholderSentinelText,
+@@ -999,14 +999,10 @@ export class AnthropicProvider implements Provider {
+         top_p?: number;
+         top_k?: number;
+       };
+-      // Haiku does not support the effort / output_config parameter or
+-      // extended cache TTL betas.
+-      // Determine the effective model (per-call override or provider default)
+-      // and gate features accordingly.
++      // Apply request capabilities to the model selected for this call.
+       const effectiveModel =
+         (restConfig as Record<string, unknown>).model?.toString() ?? this.model;
+-      const isHaiku = effectiveModel.includes("haiku");
+-      // Effort support is per-model: Haiku and Sonnet 4.5 reject the param (see isEffortSupported).
++      const isLegacyHaiku = isLegacyHaikuModel(effectiveModel);
+       const supportsEffort = isEffortSupported(effectiveModel);
+       // opus-4-7 / opus-4-8 / opus-5 / opus-5-5 and sonnet-5 / sonnet-5-5 reject `temperature`,
+       // `top_p`, and `top_k` with a 400 "`temperature`/`top_p` is deprecated
+@@ -1022,6 +1018,7 @@ export class AnthropicProvider implements Provider {
+         /claude-opus-4-[78]\b/.test(effectiveModel) ||
+         /claude-opus-5(-5)?\b/.test(effectiveModel) ||
+         /claude-sonnet-5\b/.test(effectiveModel) ||
++        /claude-haiku-5[.-]5\b/.test(effectiveModel) ||
+         /claude-fable-/.test(effectiveModel);
+       const mergedOutputConfig = {
+         ...(output_config ?? {}),
+@@ -1031,16 +1028,16 @@ export class AnthropicProvider implements Provider {
+       };
+       // Build cache_control objects: Haiku doesn't support the extended
+       // cache TTL beta, so omit the ttl field for Haiku models.
+-      const cacheControl = isHaiku
++      const cacheControl = isLegacyHaiku
+         ? { type: "ephemeral" as const }
+         : { type: "ephemeral" as const, ttl: cacheTtl };
+-      const tailCacheControl = isHaiku
++      const tailCacheControl = isLegacyHaiku
+         ? { type: "ephemeral" as const }
+         : { type: "ephemeral" as const, ttl: "5m" as const };
+ 
+       let params: Anthropic.MessageStreamParams = {
+         model: this.model,
+-        max_tokens: isHaiku
++        max_tokens: isLegacyHaiku
+           ? Math.min(
+               typeof callerMaxTokens === "number" ? callerMaxTokens : 8192,
+               8192,
+@@ -1274,7 +1271,7 @@ export class AnthropicProvider implements Provider {
+       // - Haiku: strip only the `ttl` field — Haiku does not support the
+       //   extended-cache-ttl beta, so a `ttl` would make the request invalid.
+       //   The client's own breakpoints already omit it for Haiku.
+-      if (disableCache || isHaiku) {
++      if (disableCache || isLegacyHaiku) {
+         for (const msg of sentMessages) {
+           if (!Array.isArray(msg.content)) {
+             continue;
+@@ -1320,7 +1317,7 @@ export class AnthropicProvider implements Provider {
+       // Collect request betas that are still explicit transport features.
+       // Current long-context Anthropic models expose their larger windows by
+       // model capability in the catalog/resolver, not by this generic header.
+-      const betas: string[] = isHaiku ? [] : ["extended-cache-ttl-2025-04-11"];
++      const betas: string[] = isLegacyHaiku ? [] : ["extended-cache-ttl-2025-04-11"];
+       if (useFastMode) {
+         betas.push("fast-mode-2026-02-01");
+       }
+diff --git a/assistant/src/providers/model-catalog.ts b/assistant/src/providers/model-catalog.ts
+index 7138f0107b0db90924ccfff7ff0166738239a668..701ed0a20c57e0d49469a59606db4d20ea3c9f48 100644
+--- a/assistant/src/providers/model-catalog.ts
++++ b/assistant/src/providers/model-catalog.ts
+@@ -23,6 +23,7 @@ export interface CatalogModelPricing {
+   outputPer1mTokens: number;
+   cacheWritePer1mTokens?: number;
+   cacheReadPer1mTokens?: number;
++  fastModeMultiplier?: number;
+   /**
+    * Optional long-context pricing tiers. Selected by total prompt input
+    * tokens. When set, the base fields above apply at the low-context tier
+@@ -209,6 +210,24 @@ const RAW_PROVIDER_CATALOG: ProviderCatalogEntry[] = [
+       linkLabel: "Open Anthropic Console",
+     },
+     models: [
++      {
++        id: "claude-fable-5-2",
++        displayName: "Claude Fable 5.2",
++        contextWindowTokens: 1_000_000,
++        maxOutputTokens: 128_000,
++        supportsThinking: true,
++        adaptiveThinkingOnly: true,
++        supportsCaching: true,
++        supportsVision: true,
++        supportsToolUse: true,
++        pricing: {
++          inputPer1mTokens: 8,
++          outputPer1mTokens: 40,
++          cacheWritePer1mTokens: 10,
++          cacheReadPer1mTokens: 0.2,
++          fastModeMultiplier: 2,
++        },
++      },
+       {
+         id: "claude-fable-5-1",
+         displayName: "Claude Fable 5.1",
+@@ -261,6 +280,7 @@ const RAW_PROVIDER_CATALOG: ProviderCatalogEntry[] = [
+           outputPer1mTokens: 20,
+           cacheWritePer1mTokens: 5,
+           cacheReadPer1mTokens: 0.2,
++          fastModeMultiplier: 2,
+         },
+       },
+       {
+@@ -278,6 +298,7 @@ const RAW_PROVIDER_CATALOG: ProviderCatalogEntry[] = [
+           outputPer1mTokens: 25,
+           cacheWritePer1mTokens: 6.25,
+           cacheReadPer1mTokens: 0.5,
++          fastModeMultiplier: 2,
+         },
+       },
+       {
+@@ -346,7 +367,7 @@ const RAW_PROVIDER_CATALOG: ProviderCatalogEntry[] = [
+           inputPer1mTokens: 2,
+           outputPer1mTokens: 10,
+           cacheWritePer1mTokens: 2.5,
+-          cacheReadPer1mTokens: 0.2,
++          cacheReadPer1mTokens: 0.1,
+         },
+       },
+       {
+@@ -372,7 +393,7 @@ const RAW_PROVIDER_CATALOG: ProviderCatalogEntry[] = [
+         id: "claude-sonnet-4-6",
+         displayName: "Claude Sonnet 4.6",
+         contextWindowTokens: 1000000,
+-        maxOutputTokens: 64000,
++        maxOutputTokens: 128000,
+         longContextPricingThresholdTokens: 200000,
+         supportsThinking: true,
+         supportsCaching: true,
+@@ -420,6 +441,33 @@ const RAW_PROVIDER_CATALOG: ProviderCatalogEntry[] = [
+           cacheReadPer1mTokens: 0.5,
+         },
+       },
++      {
++        id: "claude-haiku-5-5",
++        displayName: "Claude Haiku 5.5",
++        contextWindowTokens: 1_000_000,
++        maxOutputTokens: 128_000,
++        longContextPricingThresholdTokens: 100_000,
++        supportsThinking: true,
++        supportsCaching: true,
++        supportsVision: true,
++        supportsToolUse: true,
++        supportsForcedToolChoiceWithThinking: true,
++        pricing: {
++          inputPer1mTokens: 0.1,
++          outputPer1mTokens: 0.5,
++          cacheWritePer1mTokens: 0.125,
++          cacheReadPer1mTokens: 0.01,
++          tiers: [
++            {
++              inputTokenThreshold: 100_000,
++              inputPer1mTokens: 0.5,
++              outputPer1mTokens: 2.5,
++              cacheWritePer1mTokens: 0.625,
++              cacheReadPer1mTokens: 0.05,
++            },
++          ],
++        },
++      },
+       {
+         id: "claude-haiku-4-5-20251001",
+         displayName: "Claude Haiku 4.5",
+@@ -1429,7 +1477,7 @@ const RAW_PROVIDER_CATALOG: ProviderCatalogEntry[] = [
+           inputPer1mTokens: 2,
+           outputPer1mTokens: 10,
+           cacheWritePer1mTokens: 2.5,
+-          cacheReadPer1mTokens: 0.2,
++          cacheReadPer1mTokens: 0.1,
+         },
+       },
+       {
+@@ -2501,7 +2549,7 @@ const RAW_PROVIDER_CATALOG: ProviderCatalogEntry[] = [
+           inputPer1mTokens: 2,
+           outputPer1mTokens: 10,
+           cacheWritePer1mTokens: 2.5,
+-          cacheReadPer1mTokens: 0.2,
++          cacheReadPer1mTokens: 0.1,
+         },
+       },
+       {
+@@ -3148,9 +3196,14 @@ export function isAdaptiveThinkingUnsupportedModel(modelId: string): boolean {
+   );
+ }
+ 
+-/** Whether the model accepts `output_config.effort` on the native Anthropic Messages wire (Haiku family and `supportsEffort: false` models do not; OpenRouter dotted ids normalized). */
++/** Haiku 4.x accepts the legacy Haiku request options and limits. */
++export function isLegacyHaikuModel(modelId: string): boolean {
++  return modelId.includes("haiku") && !/claude-haiku-5[.-]5\b/.test(modelId);
++}
++
++/** Whether the model accepts an effort parameter on the native Anthropic wire. */
+ export function isEffortSupported(modelId: string): boolean {
+-  if (modelId.includes("haiku")) {
++  if (isLegacyHaikuModel(modelId)) {
+     return false;
+   }
+   const stripDateSuffix = (id: string): string => id.replace(/-\d{8}$/, "");
+diff --git a/assistant/src/providers/openai/chat-completions-provider.ts b/assistant/src/providers/openai/chat-completions-provider.ts
+index 88c46997233bd7f276bf3536b9d0e6f0b83a061d..a0fafe06a3adff97dbb490a0ad48424b0bfb5a4c 100644
+--- a/assistant/src/providers/openai/chat-completions-provider.ts
++++ b/assistant/src/providers/openai/chat-completions-provider.ts
+@@ -2,7 +2,10 @@ import { randomUUID } from "node:crypto";
+ 
+ import OpenAI from "openai";
+ 
+-import { connectionModelOutputCeiling } from "../../api/constants/first-party-models.js";
++import {
++  connectionModelOutputCeiling,
++  firstPartyModelProvider,
++} from "../../api/constants/first-party-models.js";
+ import { SYSTEM_PROMPT_CACHE_BOUNDARY } from "../../prompts/cache-boundary.js";
+ import { isAbortReason } from "../../util/abort-reasons.js";
+ import { ProviderError, type ProviderErrorReason } from "../../util/errors.js";
+@@ -923,6 +926,10 @@ export class OpenAIChatCompletionsProvider implements Provider {
+     options?: SendMessageOptions,
+   ): Promise<ProviderResponse> {
+     const { tools, systemPrompt, config, onEvent, signal } = options ?? {};
++    const firstPartyProvider =
++      this.name === "openai-compatible"
++        ? firstPartyModelProvider(this.client.baseURL)
++        : null;
+     const configObj = config as Record<string, unknown> | undefined;
+     const maxTokens = configObj?.max_tokens as number | undefined;
+     const modelOverride = configObj?.model as string | undefined;
+@@ -1191,6 +1198,7 @@ export class OpenAIChatCompletionsProvider implements Provider {
+       let finishReason = "unknown";
+       let upstreamFinishReason: string | undefined;
+       let responseModel = modelOverride ?? this.model;
++      let responseCreated: number | undefined;
+       let promptTokens = 0;
+       let completionTokens = 0;
+       let reasoningTokens = 0;
+@@ -1385,7 +1393,13 @@ export class OpenAIChatCompletionsProvider implements Provider {
+                 };
+               }
+             ).prompt_tokens_details;
+-            cachedPromptTokens = promptDetails?.cached_tokens ?? 0;
++            const deepSeekCachedTokens =
++              firstPartyProvider === "deepseek"
++                ? (chunk.usage as { prompt_cache_hit_tokens?: number })
++                    .prompt_cache_hit_tokens
++                : undefined;
++            cachedPromptTokens =
++              deepSeekCachedTokens ?? promptDetails?.cached_tokens ?? 0;
+             cacheWritePromptTokens = promptDetails?.cache_write_tokens ?? 0;
+           }
+ 
+@@ -1396,6 +1410,9 @@ export class OpenAIChatCompletionsProvider implements Provider {
+           if (chunk.model) {
+             responseModel = chunk.model;
+           }
++          if (firstPartyProvider === "deepseek" && chunk.created > 0) {
++            responseCreated ??= chunk.created;
++          }
+         }
+       } finally {
+         cleanupTimeout();
+@@ -1511,6 +1528,7 @@ export class OpenAIChatCompletionsProvider implements Provider {
+       // Build a synthetic response object from accumulated streaming data
+       const rawResponse = {
+         model: responseModel,
++        ...(responseCreated !== undefined ? { created: responseCreated } : {}),
+         choices: [
+           {
+             message: {
+@@ -1565,6 +1583,7 @@ export class OpenAIChatCompletionsProvider implements Provider {
+       return {
+         content,
+         model: responseModel,
++        ...(firstPartyProvider ? { actualProvider: firstPartyProvider } : {}),
+         resolvedEndpoint: this.client.baseURL,
+         usage: {
+           inputTokens: promptTokens,
+diff --git a/assistant/src/runtime/routes/conversation-query-routes.ts b/assistant/src/runtime/routes/conversation-query-routes.ts
+index d525cf951a99714a076bc9f7ad356b05cfe375ec..3484e7880f9202ac69f38c05c1ba038f8153133b 100644
+--- a/assistant/src/runtime/routes/conversation-query-routes.ts
++++ b/assistant/src/runtime/routes/conversation-query-routes.ts
+@@ -139,9 +139,10 @@ import { MANAGED_ROUTABLE_PROVIDERS } from "../../providers/vellum-model-routing
+ import { credentialKey } from "../../security/credential-key.js";
+ import { validateAllowlistFile } from "../../security/secret-allowlist.js";
+ import {
+-  resolvePricingForUsage,
+-  usesAnthropicPricingRules,
+-} from "../../util/pricing.js";
++  buildPricingUsage,
++  resolveStructuredPricing,
++} from "../../usage/pricing.js";
++import { usesAnthropicPricingRules } from "../../util/pricing.js";
+ import { resolveActorPrincipalIdForLocalGuardian } from "../local-actor-identity.js";
+ import { publishConfigChanged } from "../sync/resource-sync-events.js";
+ import {
+@@ -281,7 +282,11 @@ function replaceInferenceProfileConfig(
+   );
+ }
+ 
+-function attachEstimatedCost(summary: LlmContextSummary): LlmContextSummary {
++function attachEstimatedCost(
++  summary: LlmContextSummary,
++  response: unknown,
++  requestTimeMs: number,
++): LlmContextSummary {
+   const { provider, model, inputTokens, outputTokens } = summary;
+   if (!model || inputTokens == null || outputTokens == null) {
+     return summary;
+@@ -289,25 +294,26 @@ function attachEstimatedCost(summary: LlmContextSummary): LlmContextSummary {
+ 
+   const cacheCreation = summary.cacheCreationInputTokens ?? 0;
+   const cacheRead = summary.cacheReadInputTokens ?? 0;
+-  // `inputTokens` carries provider-shape-dependent cache accounting. Anthropic
+-  // Messages responses (native and OpenRouter `anthropic/*`) report `input_tokens`
+-  // already net of cache — cache-creation/read are separate, additive buckets —
+-  // so the full-rate portion IS `inputTokens`. OpenAI/Gemini report a total
+-  // prompt-token count with cached tokens as a subset, so the full-rate portion
+-  // is the total minus cache. `usesAnthropicPricingRules` selects the same
+-  // response shapes the pricing layer treats as Anthropic (keyed on the stored
+-  // transport provider + model), so it also distinguishes the cache accounting.
+-  const directInputTokens = usesAnthropicPricingRules(provider, model)
+-    ? Math.max(inputTokens, 0)
+-    : Math.max(inputTokens - cacheCreation - cacheRead, 0);
+-
+-  const result = resolvePricingForUsage(provider, model, {
+-    directInputTokens,
+-    outputTokens,
+-    cacheCreationInputTokens: cacheCreation,
+-    cacheReadInputTokens: cacheRead,
+-    anthropicCacheCreation: null,
+-  });
++  // Normalize the native Anthropic buckets to the inclusive input total used
++  // by the shared pricing calculator.
++  const totalInputTokens = usesAnthropicPricingRules(provider, model)
++    ? inputTokens + cacheCreation + cacheRead
++    : inputTokens;
++
++  const result = resolveStructuredPricing(
++    provider,
++    model,
++    buildPricingUsage({
++      providerName: provider,
++      model,
++      inputTokens: totalInputTokens,
++      outputTokens,
++      cacheCreationInputTokens: cacheCreation,
++      cacheReadInputTokens: cacheRead,
++      rawResponse: response,
++      requestTimeMs,
++    }),
++  );
+ 
+   return { ...summary, estimatedCostUsd: result.estimatedCostUsd };
+ }
+@@ -315,10 +321,12 @@ function attachEstimatedCost(summary: LlmContextSummary): LlmContextSummary {
+ function applyStoredProviderToLlmContextResult(
+   normalized: LlmContextNormalizationResult,
+   provider: string | null,
++  response: unknown,
++  requestTimeMs: number,
+ ): LlmContextRouteResult {
+   if (!provider) {
+     const summary = normalized.summary
+-      ? attachEstimatedCost(normalized.summary)
++      ? attachEstimatedCost(normalized.summary, response, requestTimeMs)
+       : undefined;
+     return { ...normalized, summary } as LlmContextRouteResult;
+   }
+@@ -326,7 +334,11 @@ function applyStoredProviderToLlmContextResult(
+   const mergedSummary = normalized.summary
+     ? { ...normalized.summary, provider }
+     : { provider };
+-  const summary = attachEstimatedCost(mergedSummary as LlmContextSummary);
++  const summary = attachEstimatedCost(
++    mergedSummary as LlmContextSummary,
++    response,
++    requestTimeMs,
++  );
+   return { ...normalized, summary };
+ }
+ 
+@@ -399,6 +411,8 @@ function normalizeLlmContextLog(
+   const result = applyStoredProviderToLlmContextResult(
+     normalized,
+     log.provider,
++    responsePayload,
++    log.createdAt,
+   );
+   return {
+     id: log.id,
+diff --git a/assistant/src/usage/first-party-pricing.ts b/assistant/src/usage/first-party-pricing.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..d4085daed6e16004c89da604b0123292aa74cc4f
+--- /dev/null
++++ b/assistant/src/usage/first-party-pricing.ts
+@@ -0,0 +1,103 @@
++import type { CatalogModelPricing } from "../providers/model-catalog.js";
++
++type TokenRates = readonly [
++  inputPer1mTokens: number,
++  cacheReadPer1mTokens: number,
++  outputPer1mTokens: number,
++];
++
++// Standard API rates, in USD per million tokens.
++// https://docs.z.ai/guides/overview/pricing
++const ZAI_RATES = new Map<string, TokenRates>([
++  ["glm-5.4", [1.4, 0.26, 4.4]],
++  ["glm-5.3", [1.4, 0.26, 4.4]],
++  ["glm-5.3-flash", [0.15, 0.03, 0.5]],
++  ["glm-5.3-flashx", [0.37, 0.075, 1.25]],
++  ["glm-5.3-flashx-legal", [0.37, 0.075, 1.25]],
++  ["glm-5.2", [1.4, 0.26, 4.4]],
++  ["glm-5.1", [1.4, 0.26, 4.4]],
++  ["glm-5", [1, 0.2, 3.2]],
++  ["glm-4.7", [0.6, 0.11, 2.2]],
++  ["glm-4.6", [0.6, 0.11, 2.2]],
++  ["glm-4.7-flashx", [0.07, 0.01, 0.4]],
++  ["glm-4.7-flash", [0, 0, 0]],
++  ["glm-4.5", [0.6, 0.11, 2.2]],
++  ["glm-4.5-x", [2.2, 0.45, 8.9]],
++  ["glm-4.5-air", [0.2, 0.03, 1.1]],
++  ["glm-4.5-airx", [1.1, 0.22, 4.5]],
++  ["glm-4.5-flash", [0, 0, 0]],
++  ["glm-4-32b-0414-128k", [0.1, 0.1, 0.1]],
++  ["glm-4.6v", [0.3, 0.05, 0.9]],
++  ["glm-4.6v-flashx", [0.04, 0.004, 0.4]],
++  ["glm-4.6v-flash", [0, 0, 0]],
++  ["glm-4.5v", [0.6, 0.11, 1.8]],
++]);
++
++// DeepSeek bills the Flash aliases at its current Flash rate.
++// https://api-docs.deepseek.com/quick_start/pricing/
++const DEEPSEEK_FLASH: TokenRates = [0.3, 0.006, 1.2];
++const DEEPSEEK_PRO: TokenRates = [1.32, 0.044, 3.96];
++const DEEPSEEK_PEAK_RATES = new Map<string, TokenRates>([
++  ["deepseek-flash", DEEPSEEK_FLASH],
++  ["deepseek-v4-flash", DEEPSEEK_FLASH],
++  ["deepseek-v4-flash-vision-exp", DEEPSEEK_FLASH],
++  ["deepseek-v4.1-flash-1017", DEEPSEEK_FLASH],
++  ["deepseek-v4-pro", DEEPSEEK_PRO],
++  ["deepseek-v4-pro-0813", DEEPSEEK_PRO],
++]);
++
++// State Council holiday schedules. The UTC peak windows occur on the same
++// calendar day in China, so ISO dates also identify the relevant local holiday.
++// https://www.gov.cn/zhengce/zhengceku/202511/content_7047091.htm
++// https://www.gov.cn/zhengce/content/202611/content_7085101.htm
++const CHINESE_PUBLIC_HOLIDAYS = [
++  ["2026-01-01", "2026-01-03"],
++  ["2026-02-15", "2026-02-23"],
++  ["2026-04-04", "2026-04-06"],
++  ["2026-05-01", "2026-05-05"],
++  ["2026-06-19", "2026-06-21"],
++  ["2026-09-25", "2026-09-27"],
++  ["2026-10-01", "2026-10-07"],
++  ["2027-01-01", "2027-01-03"],
++  ["2027-02-05", "2027-02-13"],
++  ["2027-04-03", "2027-04-05"],
++  ["2027-05-01", "2027-05-05"],
++  ["2027-06-09", "2027-06-09"],
++  ["2027-09-15", "2027-09-15"],
++  ["2027-10-01", "2027-10-07"],
++] as const;
++
++function isDeepSeekPeak(requestTimeMs: number): boolean {
++  const date = new Date(requestTimeMs);
++  const weekday = date.getUTCDay();
++  const hour = date.getUTCHours();
++  if (weekday < 1 || weekday > 5 || !((hour >= 1 && hour < 4) || (hour >= 6 && hour < 10))) {
++    return false;
++  }
++  const day = date.toISOString().slice(0, 10);
++  return !CHINESE_PUBLIC_HOLIDAYS.some(([start, end]) => start <= day && day <= end);
++}
++
++export function firstPartyPricing(
++  provider: string,
++  model: string,
++  requestTimeMs: number = Date.now(),
++): CatalogModelPricing | undefined {
++  const slug = model.toLowerCase();
++  const rates =
++    provider === "zai"
++      ? ZAI_RATES.get(slug)
++      : provider === "deepseek"
++        ? DEEPSEEK_PEAK_RATES.get(slug)
++        : undefined;
++  if (!rates) {
++    return undefined;
++  }
++  const multiplier =
++    provider === "deepseek" && !isDeepSeekPeak(requestTimeMs) ? 0.5 : 1;
++  return {
++    inputPer1mTokens: rates[0] * multiplier,
++    cacheReadPer1mTokens: rates[1] * multiplier,
++    outputPer1mTokens: rates[2] * multiplier,
++  };
++}
+diff --git a/assistant/src/usage/pricing.ts b/assistant/src/usage/pricing.ts
+index c653ae418dad7599058b0a40f4d8eaf02b589e32..935e97719ea9dfedd46e06616200b0ae0a50ae00 100644
+--- a/assistant/src/usage/pricing.ts
++++ b/assistant/src/usage/pricing.ts
+@@ -138,6 +138,7 @@ export function buildPricingUsage(input: {
+   cacheCreationInputTokens?: number | null;
+   cacheReadInputTokens?: number | null;
+   rawResponse?: unknown;
++  requestTimeMs?: number;
+ }): PricingUsage & {
+   directInputTokens: number;
+   cacheCreationInputTokens: number;
+@@ -160,6 +161,11 @@ export function buildPricingUsage(input: {
+     input.providerName,
+     input.model,
+   );
++  const created = asRecord(input.rawResponse)?.created;
++  const requestTimeMs =
++    typeof created === "number" && Number.isFinite(created) && created > 0
++      ? created * 1_000
++      : input.requestTimeMs;
+   return {
+     directInputTokens,
+     outputTokens: normalizeTokenCount(input.outputTokens),
+@@ -169,6 +175,7 @@ export function buildPricingUsage(input: {
+       ? extractAnthropicCacheCreation(input.rawResponse)
+       : null,
+     speed: useAnthropicRules ? extractAnthropicSpeed(input.rawResponse) : null,
++    ...(requestTimeMs !== undefined ? { requestTimeMs } : {}),
+   };
+ }
+ 
+diff --git a/assistant/src/usage/types.ts b/assistant/src/usage/types.ts
+index 41d92c94504cea532958ee0ac0da43e05da62f5b..ad6a263bcc3f8860b2856142a16d05f8194fbbf0 100644
+--- a/assistant/src/usage/types.ts
++++ b/assistant/src/usage/types.ts
+@@ -29,6 +29,8 @@ export interface PricingUsage {
+   anthropicCacheCreation: AnthropicCacheCreationTokenDetails | null;
+   /** Anthropic fast mode speed indicator from the API response. */
+   speed?: "fast" | "standard" | null;
++  /** Upstream request timestamp in milliseconds, used for time-of-day rates. */
++  requestTimeMs?: number;
+ }
+ 
+ /**
+diff --git a/assistant/src/util/pricing.ts b/assistant/src/util/pricing.ts
+index b3f7923531688736ff38e433e55503d4b3d0e14f..280d9abb4da3a3a01573447f1d6808938485da3b 100644
+--- a/assistant/src/util/pricing.ts
++++ b/assistant/src/util/pricing.ts
+@@ -6,6 +6,7 @@ import type {
+   CatalogModelPricingTier,
+ } from "../providers/model-catalog.js";
+ import { PROVIDER_CATALOG } from "../providers/model-catalog.js";
++import { firstPartyPricing } from "../usage/first-party-pricing.js";
+ import type { PricingResult, PricingUsage } from "../usage/types.js";
+ 
+ interface ModelPricing {
+@@ -13,6 +14,7 @@ interface ModelPricing {
+   outputPer1M: number; // USD per 1M output tokens
+   cacheReadPer1M?: number; // USD per 1M cache-read input tokens
+   cacheWritePer1M?: number; // USD per 1M cache-write input tokens
++  fastModeMultiplier?: number;
+   tiers?: ModelPricingTier[];
+ }
+ 
+@@ -30,7 +32,7 @@ const ANTHROPIC_PROMPT_CACHE_MULTIPLIERS = {
+   write1h: 2,
+ } as const;
+ 
+-/** Fast mode pricing is 6x standard rates for all token types. */
++/** Historical fast mode rate for models without a rate in the catalog. */
+ const ANTHROPIC_FAST_MODE_MULTIPLIER = 6;
+ 
+ /**
+@@ -97,6 +99,7 @@ function catalogPricingToInternal(p: CatalogModelPricing): ModelPricing {
+     outputPer1M: p.outputPer1mTokens,
+     cacheReadPer1M: p.cacheReadPer1mTokens,
+     cacheWritePer1M: p.cacheWritePer1mTokens,
++    fastModeMultiplier: p.fastModeMultiplier,
+     tiers: p.tiers?.map(catalogTierToInternal),
+   };
+ }
+@@ -356,10 +359,10 @@ function calculateUsageCost(
+ ): number {
+   const useAnthropicRules = usesAnthropicPricingRules(provider, model);
+   const tieredPricing = selectPricingTier(pricing, usage);
+-  // Anthropic fast mode: 6x multiplier on base rates (cache multipliers stack on top)
++  // Anthropic fast mode premiums also apply to cached tokens.
+   const speedMultiplier =
+     useAnthropicRules && usage.speed === "fast"
+-      ? ANTHROPIC_FAST_MODE_MULTIPLIER
++      ? (tieredPricing.fastModeMultiplier ?? ANTHROPIC_FAST_MODE_MULTIPLIER)
+       : 1;
+   const effectivePricing: ModelPricing = {
+     inputPer1M: tieredPricing.inputPer1M * speedMultiplier,
+@@ -457,7 +460,14 @@ export function resolvePricingForUsage(
+     return { estimatedCostUsd: null, pricingStatus: "unpriced" };
+   }
+ 
+-  const pricing = findPricing(provider, model);
++  const firstPartyRate = firstPartyPricing(
++    provider,
++    model,
++    usage.requestTimeMs,
++  );
++  const pricing = firstPartyRate
++    ? catalogPricingToInternal(firstPartyRate)
++    : findPricing(provider, model);
+   if (!pricing) {
+     return { estimatedCostUsd: null, pricingStatus: "unpriced" };
+   }
+@@ -477,8 +487,16 @@ export function resolvePricingForUsageWithOverrides(
+   usage: PricingUsage,
+   overrides?: ModelPricingOverride[],
+ ): PricingResult {
+-  const bestOverride = findOverride(overrides, provider, model);
++  const bestOverride =
++    findOverride(overrides, provider, model) ??
++    (provider === "deepseek" || provider === "zai"
++      ? findOverride(overrides, "openai-compatible", model)
++      : undefined);
+   if (bestOverride) {
++    const fastModeMultiplier = usesAnthropicPricingRules(provider, model)
++      ? findCatalogPricing("anthropic", normalizeAnthropicModelId(model))
++          ?.fastModeMultiplier
++      : undefined;
+     return {
+       estimatedCostUsd: calculateUsageCost(
+         provider,
+@@ -486,6 +504,7 @@ export function resolvePricingForUsageWithOverrides(
+         {
+           inputPer1M: bestOverride.inputPer1M,
+           outputPer1M: bestOverride.outputPer1M,
++          fastModeMultiplier,
+         },
+         usage,
+       ),
+diff --git a/clients/web/src/assistant/llm-model-catalog.ts b/clients/web/src/assistant/llm-model-catalog.ts
+index d644f4526989e7b1f6b562684b71cc365c10ce4e..6a57794f20f5dce2e0578d11b5a56dc4c64d18c5 100644
+--- a/clients/web/src/assistant/llm-model-catalog.ts
++++ b/clients/web/src/assistant/llm-model-catalog.ts
+@@ -49,6 +49,16 @@ export interface LlmCatalogModel {
+ 
+ export const MODELS_BY_PROVIDER = {
+   anthropic: [
++    {
++      id: "claude-fable-5-2",
++      displayName: "Claude Fable 5.2",
++      family: "claude-fable",
++      contextWindowTokens: 1_000_000,
++      defaultContextWindowTokens: 200_000,
++      maxOutputTokens: 128_000,
++      supportsThinking: true,
++      adaptiveThinkingOnly: true,
++    },
+     {
+       id: "claude-fable-5-1",
+       displayName: "Claude Fable 5.1",
+@@ -149,7 +159,7 @@ export const MODELS_BY_PROVIDER = {
+       family: "claude-sonnet",
+       contextWindowTokens: 1_000_000,
+       defaultContextWindowTokens: 200_000,
+-      maxOutputTokens: 64_000,
++      maxOutputTokens: 128_000,
+       supportsThinking: true,
+       longContextPricingThresholdTokens: 200_000,
+     },
+@@ -171,6 +181,16 @@ export const MODELS_BY_PROVIDER = {
+       maxOutputTokens: 64_000,
+       supportsThinking: true,
+     },
++    {
++      id: "claude-haiku-5-5",
++      displayName: "Claude Haiku 5.5",
++      family: "claude-haiku",
++      contextWindowTokens: 1_000_000,
++      defaultContextWindowTokens: 200_000,
++      maxOutputTokens: 128_000,
++      supportsThinking: true,
++      longContextPricingThresholdTokens: 100_000,
++    },
+     {
+       id: "claude-haiku-4-5-20251001",
+       displayName: "Claude Haiku 4.5",
+@@ -194,7 +214,7 @@ export const MODELS_BY_PROVIDER = {
+       id: "gpt-6.1-sol",
+       displayName: "GPT-6.1 Sol",
+       contextWindowTokens: 1_050_000,
+-      defaultContextWindowTokens: 272_000,
++      defaultContextWindowTokens: 200_000,
+       maxOutputTokens: 128_000,
+       supportsThinking: true,
+       longContextPricingThresholdTokens: 272_000,
+@@ -203,7 +223,7 @@ export const MODELS_BY_PROVIDER = {
+       id: "gpt-6.1-terra",
+       displayName: "GPT-6.1 Terra",
+       contextWindowTokens: 1_050_000,
+-      defaultContextWindowTokens: 500_000,
++      defaultContextWindowTokens: 200_000,
+       maxOutputTokens: 128_000,
+       supportsThinking: true,
+       longContextPricingThresholdTokens: 272_000,
+diff --git a/clients/web/src/domains/chat/inspector/inspector-formatters.ts b/clients/web/src/domains/chat/inspector/inspector-formatters.ts
+index 3ed0d4d9a6cfb33398b8ec06777a9a144605c543..e9253c856eb1cca04af9b607bf3e39415a5600ec 100644
+--- a/clients/web/src/domains/chat/inspector/inspector-formatters.ts
++++ b/clients/web/src/domains/chat/inspector/inspector-formatters.ts
+@@ -19,7 +19,7 @@ const costFormatter = new Intl.NumberFormat(undefined, {
+   style: "currency",
+   currency: "USD",
+   minimumFractionDigits: 2,
+-  maximumFractionDigits: 4,
++  maximumFractionDigits: 6,
+ });
+ 
+ const dateTimeFormatter = new Intl.DateTimeFormat(undefined, {
+@@ -41,6 +41,9 @@ export function formatCost(value: number | null | undefined): string {
+   if (value == null || !Number.isFinite(value)) {
+     return MISSING_VALUE;
+   }
++  if (value > 0 && value < 0.000001) {
++    return "<" + costFormatter.format(0.000001);
++  }
+   return costFormatter.format(value);
+ }
+ 
+diff --git a/clients/web/src/domains/settings/billing/usage/format.ts b/clients/web/src/domains/settings/billing/usage/format.ts
+index 160e865a8fdd343ad995ad3652276f0482a4562d..0fe32d5e1b0b649fe8bdaefa4fa73335cf675d38 100644
+--- a/clients/web/src/domains/settings/billing/usage/format.ts
++++ b/clients/web/src/domains/settings/billing/usage/format.ts
+@@ -29,5 +29,12 @@ export function formatCost(usd: number): string {
+   if (!Number.isFinite(usd) || usd === 0) {
+     return "$0.00";
+   }
+-  return `$${usd.toFixed(2)}`;
++  if (usd > 0 && usd < 0.000001) {
++    return "<$0.000001";
++  }
++  const formatted =
++    usd > 0 && usd < 0.01
++      ? usd.toFixed(6).replace(/0+$/, "")
++      : usd.toFixed(2);
++  return "$" + formatted;
+ }
+diff --git a/meta/llm-provider-catalog.json b/meta/llm-provider-catalog.json
+index 294b5f26e55756343bd711c89aed1f1c33a2655a..8b90bdb68c1d801ca06a43426ed24361a5a71fe0 100644
+--- a/meta/llm-provider-catalog.json
++++ b/meta/llm-provider-catalog.json
+@@ -17,6 +17,26 @@
+       "supportsPlatformAuth": true,
+       "defaultModel": "claude-opus-4-8",
+       "models": [
++        {
++          "id": "claude-fable-5-2",
++          "displayName": "Claude Fable 5.2",
++          "contextWindowTokens": 1000000,
++          "maxOutputTokens": 128000,
++          "defaultContextWindowTokens": 200000,
++          "longContextMode": "native-model",
++          "supportsThinking": true,
++          "adaptiveThinkingOnly": true,
++          "supportsCaching": true,
++          "supportsVision": true,
++          "supportsToolUse": true,
++          "pricing": {
++            "inputPer1mTokens": 8,
++            "outputPer1mTokens": 40,
++            "cacheWritePer1mTokens": 10,
++            "cacheReadPer1mTokens": 0.2,
++            "fastModeMultiplier": 2
++          }
++        },
+         {
+           "id": "claude-fable-5-1",
+           "displayName": "Claude Fable 5.1",
+@@ -74,7 +94,8 @@
+             "inputPer1mTokens": 4,
+             "outputPer1mTokens": 20,
+             "cacheWritePer1mTokens": 5,
+-            "cacheReadPer1mTokens": 0.2
++            "cacheReadPer1mTokens": 0.2,
++            "fastModeMultiplier": 2
+           }
+         },
+         {
+@@ -93,7 +114,8 @@
+             "inputPer1mTokens": 5,
+             "outputPer1mTokens": 25,
+             "cacheWritePer1mTokens": 6.25,
+-            "cacheReadPer1mTokens": 0.5
++            "cacheReadPer1mTokens": 0.5,
++            "fastModeMultiplier": 2
+           }
+         },
+         {
+@@ -170,7 +192,7 @@
+             "inputPer1mTokens": 2,
+             "outputPer1mTokens": 10,
+             "cacheWritePer1mTokens": 2.5,
+-            "cacheReadPer1mTokens": 0.2
++            "cacheReadPer1mTokens": 0.1
+           }
+         },
+         {
+@@ -196,7 +218,7 @@
+           "id": "claude-sonnet-4-6",
+           "displayName": "Claude Sonnet 4.6",
+           "contextWindowTokens": 1000000,
+-          "maxOutputTokens": 64000,
++          "maxOutputTokens": 128000,
+           "defaultContextWindowTokens": 200000,
+           "longContextPricingThresholdTokens": 200000,
+           "longContextMode": "native-model",
+@@ -247,6 +269,34 @@
+             "cacheReadPer1mTokens": 0.5
+           }
+         },
++        {
++          "id": "claude-haiku-5-5",
++          "displayName": "Claude Haiku 5.5",
++          "contextWindowTokens": 1000000,
++          "maxOutputTokens": 128000,
++          "defaultContextWindowTokens": 200000,
++          "longContextPricingThresholdTokens": 100000,
++          "longContextMode": "native-model",
++          "supportsThinking": true,
++          "supportsCaching": true,
++          "supportsVision": true,
++          "supportsToolUse": true,
++          "pricing": {
++            "inputPer1mTokens": 0.1,
++            "outputPer1mTokens": 0.5,
++            "cacheWritePer1mTokens": 0.125,
++            "cacheReadPer1mTokens": 0.01,
++            "tiers": [
++              {
++                "inputTokenThreshold": 100000,
++                "inputPer1mTokens": 0.5,
++                "outputPer1mTokens": 2.5,
++                "cacheWritePer1mTokens": 0.625,
++                "cacheReadPer1mTokens": 0.05
++              }
++            ]
++          }
++        },
+         {
+           "id": "claude-haiku-4-5-20251001",
+           "displayName": "Claude Haiku 4.5",
+@@ -311,6 +361,62 @@
+             ]
+           }
+         },
++        {
++          "id": "gpt-6.1-sol",
++          "displayName": "GPT-6.1 Sol",
++          "contextWindowTokens": 1050000,
++          "maxOutputTokens": 128000,
++          "defaultContextWindowTokens": 200000,
++          "longContextPricingThresholdTokens": 272000,
++          "longContextMode": "native-model",
++          "supportsThinking": true,
++          "supportsCaching": true,
++          "supportsVision": true,
++          "supportsToolUse": true,
++          "pricing": {
++            "inputPer1mTokens": 2,
++            "outputPer1mTokens": 10,
++            "cacheWritePer1mTokens": 2.5,
++            "cacheReadPer1mTokens": 0.1,
++            "tiers": [
++              {
++                "inputTokenThreshold": 272000,
++                "inputPer1mTokens": 4,
++                "outputPer1mTokens": 15,
++                "cacheWritePer1mTokens": 5,
++                "cacheReadPer1mTokens": 0.2
++              }
++            ]
++          }
++        },
++        {
++          "id": "gpt-6.1-terra",
++          "displayName": "GPT-6.1 Terra",
++          "contextWindowTokens": 1050000,
++          "maxOutputTokens": 128000,
++          "defaultContextWindowTokens": 200000,
++          "longContextPricingThresholdTokens": 272000,
++          "longContextMode": "native-model",
++          "supportsThinking": true,
++          "supportsCaching": true,
++          "supportsVision": true,
++          "supportsToolUse": true,
++          "pricing": {
++            "inputPer1mTokens": 1,
++            "outputPer1mTokens": 5,
++            "cacheWritePer1mTokens": 1.25,
++            "cacheReadPer1mTokens": 0.1,
++            "tiers": [
++              {
++                "inputTokenThreshold": 272000,
++                "inputPer1mTokens": 2,
++                "outputPer1mTokens": 7.5,
++                "cacheWritePer1mTokens": 2.5,
++                "cacheReadPer1mTokens": 0.2
++              }
++            ]
++          }
++        },
+         {
+           "id": "gpt-6-sol",
+           "displayName": "GPT-6 Sol",
+@@ -1200,7 +1306,7 @@
+             "inputPer1mTokens": 2,
+             "outputPer1mTokens": 10,
+             "cacheWritePer1mTokens": 2.5,
+-            "cacheReadPer1mTokens": 0.2
++            "cacheReadPer1mTokens": 0.1
+           }
+         },
+         {
+@@ -2311,7 +2417,7 @@
+             "inputPer1mTokens": 2,
+             "outputPer1mTokens": 10,
+             "cacheWritePer1mTokens": 2.5,
+-            "cacheReadPer1mTokens": 0.2
++            "cacheReadPer1mTokens": 0.1
+           }
+         },
+         {
