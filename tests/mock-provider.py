@@ -16,6 +16,14 @@ class Handler(BaseHTTPRequestHandler):
             self.send_error(400)
             return
         self.send_response(200)
+        if not body.get("stream"):
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(json.dumps({
+                "id": "fixture", "object": "chat.completion", "created": 1, "model": body["model"],
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "AIO fixture reply"}, "finish_reason": "stop"}],
+            }).encode())
+            return
         self.send_header("Content-Type", "text/event-stream")
         self.end_headers()
         for delta, reason in (({"role": "assistant", "content": "AIO fixture reply"}, None), ({}, "stop")):

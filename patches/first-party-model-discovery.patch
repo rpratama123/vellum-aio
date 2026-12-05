@@ -1,0 +1,1163 @@
+diff --git a/assistant/src/__tests__/llm-context-resolution.test.ts b/assistant/src/__tests__/llm-context-resolution.test.ts
+index 477e231..3100692 100644
+--- a/assistant/src/__tests__/llm-context-resolution.test.ts
++++ b/assistant/src/__tests__/llm-context-resolution.test.ts
+@@ -3,9 +3,34 @@ import { describe, expect, mock, test } from "bun:test";
+ // Entry-name providers resolve context limits through their row's kind, so
+ // the tests control the row store directly. A dangling label (no row) falls
+ // back to the model's catalog owner.
+-const connectionRows = new Map<string, { name: string; provider: string }>([
++const connectionRows = new Map<
++  string,
++  {
++    name: string;
++    provider: string;
++    models?: {
++      id: string;
++      contextWindowTokens: number;
++      maxOutputTokens: number;
++    }[];
++  }
++>([
+   ["openai-work", { name: "openai-work", provider: "openai" }],
+   ["my-endpoint", { name: "my-endpoint", provider: "openai-compatible" }],
++  [
++    "deepseek-fixture",
++    {
++      name: "deepseek-fixture",
++      provider: "openai-compatible",
++      models: [
++        {
++          id: "deepseek-flash",
++          contextWindowTokens: 1_048_576,
++          maxOutputTokens: 393_216,
++        },
++      ],
++    },
++  ],
+ ]);
+ mock.module("../persistence/db-connection.js", () => ({
+   getDb: () => ({}),
+@@ -187,6 +212,26 @@ describe("resolveEffectiveContextWindow", () => {
+     expect(resolved.maxOutputTokens).toBeUndefined();
+   });
+ 
++  test("reserves the selected output budget inside a connection's total context", () => {
++    const llm = LLMSchema.parse({
++      profiles: {
++        custom: {
++          provider: "deepseek-fixture",
++          model: "deepseek-flash",
++          maxTokens: 70_000,
++          contextWindow: { maxInputTokens: 1_048_576 },
++        },
++      },
++      activeProfile: "custom",
++    });
++    const resolved = resolveEffectiveContextWindow({
++      llm,
++      callSite: "mainAgent",
++    });
++    expect(resolved.maxInputTokens).toBe(978_576);
++    expect(resolved.maxOutputTokens).toBe(393_216);
++  });
++
+   test("a label with no row falls back to the model's catalog owner", () => {
+     const llm = LLMSchema.parse({
+       profiles: {
+diff --git a/assistant/src/api/constants/first-party-models.ts b/assistant/src/api/constants/first-party-models.ts
+new file mode 100644
+index 0000000..43a4785
+--- /dev/null
++++ b/assistant/src/api/constants/first-party-models.ts
+@@ -0,0 +1,54 @@
++import { MIN_INPUT_RESERVE_TOKENS } from "./profile-config-validation.js";
++
++/** Match the official API base URLs, including DeepSeek's OpenAI alias. */
++export function firstPartyModelProvider(baseUrl?: string | null) {
++  if (!baseUrl) {
++    return null;
++  }
++  try {
++    const url = new URL(baseUrl);
++    if (url.username || url.password || url.search || url.hash) {
++      return null;
++    }
++    const path = url.pathname.replace(/\/+$/, "");
++    if (
++      url.origin === "https://api.deepseek.com" &&
++      (path === "" || path === "/v1")
++    ) {
++      return "deepseek";
++    }
++    if (url.origin === "https://api.z.ai" && path === "/api/paas/v4") {
++      return "zai";
++    }
++  } catch {
++    return null;
++  }
++  return null;
++}
++
++type ConnectionModelLimits = {
++  contextWindowTokens?: number;
++  maxOutputTokens?: number;
++};
++
++/** Keep room for prompt input even when an endpoint advertises overlapping limits. */
++export function connectionModelOutputCeiling(model?: ConnectionModelLimits) {
++  const contextLimit = model?.contextWindowTokens;
++  return Math.min(
++    model?.maxOutputTokens ?? Infinity,
++    contextLimit === undefined
++      ? Infinity
++      : Math.max(1, contextLimit - MIN_INPUT_RESERVE_TOKENS - 1),
++  );
++}
++
++export function connectionModelInputCeiling(
++  model: ConnectionModelLimits,
++  requestedOutput: number,
++) {
++  if (model.contextWindowTokens === undefined) {
++    return undefined;
++  }
++  const output = Math.min(requestedOutput, connectionModelOutputCeiling(model));
++  return Math.max(1, model.contextWindowTokens - output);
++}
+diff --git a/assistant/src/api/index.ts b/assistant/src/api/index.ts
+index 57d2d70..8b45d0f 100644
+--- a/assistant/src/api/index.ts
++++ b/assistant/src/api/index.ts
+@@ -173,6 +173,11 @@ export {
+   type PersonalityAxisId,
+   type PersonalityDirectionAxis,
+ } from "./constants/personality-sliders.js";
++export {
++  connectionModelInputCeiling,
++  connectionModelOutputCeiling,
++  firstPartyModelProvider,
++} from "./constants/first-party-models.js";
+ export {
+   MIN_INPUT_RESERVE_TOKENS,
+   type ProfileConfigIssue,
+diff --git a/assistant/src/config/llm-context-resolution.ts b/assistant/src/config/llm-context-resolution.ts
+index fd7a893..14ea312 100644
+--- a/assistant/src/config/llm-context-resolution.ts
++++ b/assistant/src/config/llm-context-resolution.ts
+@@ -1,4 +1,8 @@
+-import { resolveEntryProviderKind } from "../providers/connection-resolution.js";
++import { connectionModelInputCeiling } from "../api/constants/first-party-models.js";
++import {
++  resolveConnectionModel,
++  resolveEntryProviderKind,
++} from "../providers/connection-resolution.js";
+ import { ROUTING_IDENTITY_PROVIDERS } from "../providers/inference/auth.js";
+ import {
+   getCatalogProviderForModel,
+@@ -71,7 +75,14 @@ export function resolveEffectiveContextWindow({
+     (provider) => provider.id === catalogProviderId,
+   )?.models.find((model) => model.id === resolved.model);
+ 
++  const connectionModel = resolveConnectionModel(
++    resolved.provider,
++    resolved.model,
++    resolved.provider_connection,
++  );
+   const modelMaxInputTokens =
++    (connectionModel &&
++      connectionModelInputCeiling(connectionModel, resolved.maxTokens)) ??
+     catalogModel?.contextWindowTokens ??
+     DEFAULT_CONTEXT_WINDOW_MAX_INPUT_TOKENS;
+   const defaultInputTokens =
+@@ -94,7 +105,8 @@ export function resolveEffectiveContextWindow({
+     targetBudgetRatio: resolved.contextWindow.targetBudgetRatio,
+     overflowRecovery: resolved.contextWindow.overflowRecovery,
+     isLongContextEnabled: maxInputTokens > defaultInputTokens,
+-    maxOutputTokens: catalogModel?.maxOutputTokens,
++    maxOutputTokens:
++      connectionModel?.maxOutputTokens ?? catalogModel?.maxOutputTokens,
+   };
+ }
+ 
+diff --git a/assistant/src/providers/connection-resolution.ts b/assistant/src/providers/connection-resolution.ts
+index 8cf268b..d2403a7 100644
+--- a/assistant/src/providers/connection-resolution.ts
++++ b/assistant/src/providers/connection-resolution.ts
+@@ -43,6 +43,7 @@ import {
+ } from "./connection-model-compat.js";
+ import {
+   ROUTING_IDENTITY_PROVIDERS,
++  type ConnectionModel,
+   VALID_CONNECTION_PROVIDERS,
+ } from "./inference/auth.js";
+ import {
+@@ -96,6 +97,30 @@ export function resolveEntryConnectionName(
+   }
+ }
+ 
++/** Model limits belong to the selected connection, even when IDs overlap. */
++export function resolveConnectionModel(
++  provider: string,
++  model: string,
++  connectionName?: string | null,
++): ConnectionModel | undefined {
++  const name = connectionName ?? resolveEntryConnectionName(provider);
++  if (!name) {
++    return undefined;
++  }
++  try {
++    const connection = getConnection(getDb(), name);
++    if (
++      connection?.provider === "openai-compatible" &&
++      (provider === "openai-compatible" || provider === name)
++    ) {
++      return connection.models?.find((candidate) => candidate.id === model);
++    }
++  } catch {
++    // Context sizing and validation can use their defaults while the DB opens.
++  }
++  return undefined;
++}
++
+ /**
+  * Write-surface membership for a PROFILE provider value: the known vendor
+  * and identity set, plus existing connection entry rows. Fail-closed on DB
+diff --git a/assistant/src/providers/inference/__tests__/adapter-factory-openai-compatible.test.ts b/assistant/src/providers/inference/__tests__/adapter-factory-openai-compatible.test.ts
+index a01fd80..d2e3d8b 100644
+--- a/assistant/src/providers/inference/__tests__/adapter-factory-openai-compatible.test.ts
++++ b/assistant/src/providers/inference/__tests__/adapter-factory-openai-compatible.test.ts
+@@ -89,6 +89,26 @@ describe("adapter factory", () => {
+     ).toBe("reasoning_content");
+   });
+ 
++  test("first-party chat completions use max_tokens and honor the discovered cap", async () => {
++    const adapter = buildProviderAdapter("openai-compatible", {
++      apiKey: "test-key",
++      model: "deepseek-flash",
++      streamTimeoutMs: 60_000,
++      baseURL: "https://api.deepseek.com",
++      useNativeWebSearch: false,
++      connectionModels: [{ id: "deepseek-flash", maxOutputTokens: 393_216 }],
++    });
++    expect(adapter).toBeInstanceOf(OpenAIChatCompletionsProvider);
++    const provider = adapter as OpenAIChatCompletionsProvider;
++    const requests = stubChatCreate(provider);
++    await provider.sendMessage(
++      [{ role: "user", content: [{ type: "text", text: "hello" }] }],
++      { config: { max_tokens: 400_000 } },
++    );
++    expect(requests[0]).toMatchObject({ max_tokens: 393_216 });
++    expect(requests[0]).not.toHaveProperty("max_completion_tokens");
++  });
++
+   test("litellm round-trips thinking as reasoning_content", () => {
+     const adapter = buildProviderAdapter("litellm", {
+       apiKey: "test-key",
+diff --git a/assistant/src/providers/inference/__tests__/model-discovery.test.ts b/assistant/src/providers/inference/__tests__/model-discovery.test.ts
+new file mode 100644
+index 0000000..7387cc2
+--- /dev/null
++++ b/assistant/src/providers/inference/__tests__/model-discovery.test.ts
+@@ -0,0 +1,158 @@
++import { afterAll, beforeAll, expect, spyOn, test } from "bun:test";
++import { inArray } from "drizzle-orm";
++
++import { getDb } from "../../../persistence/db-connection.js";
++import { initializeDb } from "../../../persistence/db-init.js";
++import { providerConnections } from "../../../persistence/schema/inference.js";
++import { ROUTES } from "../../../runtime/routes/inference-provider-connection-routes.js";
++import { credentialKey } from "../../../security/credential-key.js";
++import {
++  deleteSecureKeyAsync,
++  setSecureKeyAsync,
++} from "../../../security/secure-keys.js";
++import { getConnection } from "../connections.js";
++
++const credential = credentialKey("discovery-fixture", "api_key");
++const auth = { type: "api_key", credential } as const;
++const create = ROUTES.find(
++  (route) => route.operationId === "inference_provider_connections_create",
++)!.handler;
++const update = ROUTES.find(
++  (route) => route.operationId === "inference_provider_connections_update",
++)!.handler;
++
++function mockProviderFetch(
++  implementation: (
++    ...args: Parameters<typeof fetch>
++  ) => ReturnType<typeof fetch>,
++) {
++  const { preconnect } = globalThis.fetch;
++  return spyOn(globalThis, "fetch").mockImplementation(
++    Object.assign(implementation, { preconnect }),
++  );
++}
++
++beforeAll(async () => {
++  await initializeDb();
++  await setSecureKeyAsync(credential, "fixture-key");
++});
++
++afterAll(async () => {
++  getDb()
++    .delete(providerConnections)
++    .where(
++      inArray(providerConnections.name, [
++        "deepseek-fixture",
++        "zai-fixture",
++        "unrelated-fixture",
++      ]),
++    )
++    .run();
++  await deleteSecureKeyAsync(credential);
++});
++
++test("imports authenticated DeepSeek models and retains saved entries on refresh and failure", async () => {
++  let result = Response.json({
++    data: [
++      {
++        id: "deepseek-flash",
++        name: "DeepSeek Flash",
++        context_window: 1_048_576,
++        max_output_tokens: 393_216,
++      },
++    ],
++  });
++  const fetchMock = mockProviderFetch(
++    async (url, init) => {
++      if (url === "https://api.deepseek.com/models") {
++        expect(new Headers(init?.headers).get("Authorization")).toBe(
++          "Bearer fixture-key",
++        );
++        expect(init?.redirect).toBe("error");
++        return result.clone();
++      }
++      expect(url).toBe("https://api.deepseek.com/v1/chat/completions");
++      return Response.json({});
++    },
++  );
++  try {
++    const name = "deepseek-fixture";
++    await create({
++      body: {
++        name,
++        label: "DeepSeek fixture",
++        provider: "openai-compatible",
++        base_url: "https://api.deepseek.com/v1",
++        auth,
++      },
++    });
++    expect(getConnection(getDb(), name)?.models).toEqual([
++      {
++        id: "deepseek-flash",
++        displayName: "DeepSeek Flash",
++        contextWindowTokens: 1_048_576,
++        maxOutputTokens: 393_216,
++      },
++    ]);
++
++    result = Response.json({
++      data: [{ id: "new-model", context_window: "unknown" }],
++    });
++    await update({ pathParams: { name }, body: { discover_models: true } });
++    const saved = getConnection(getDb(), name)?.models;
++    expect(saved?.map((model) => model.id)).toEqual([
++      "deepseek-flash",
++      "new-model",
++    ]);
++    expect(saved?.[1]?.contextWindowTokens).toBeUndefined();
++
++    result = Response.json({}, { status: 401 });
++    await expect(
++      update({ pathParams: { name }, body: { discover_models: true } }),
++    ).rejects.toThrow("HTTP 401");
++    expect(getConnection(getDb(), name)?.models).toEqual(saved);
++  } finally {
++    fetchMock.mockRestore();
++  }
++});
++
++test("uses the published Z.ai preset and keeps model IDs manual for unrelated endpoints", async () => {
++  const fetchMock = mockProviderFetch(
++    async (url) => {
++      expect(url).toBe("https://api.z.ai/api/paas/v4/chat/completions");
++      return Response.json({});
++    },
++  );
++  try {
++    const name = "zai-fixture";
++    await create({
++      body: {
++        name,
++        label: "Z.ai fixture",
++        provider: "openai-compatible",
++        base_url: "https://api.z.ai/api/paas/v4/",
++        auth,
++      },
++    });
++    expect(getConnection(getDb(), name)?.models?.[0]).toMatchObject({
++      id: "glm-5.4",
++      contextWindowTokens: 1_000_000,
++      maxOutputTokens: 131_072,
++    });
++
++    await expect(
++      create({
++        body: {
++          name: "unrelated-fixture",
++          label: "Unrelated fixture",
++          provider: "openai-compatible",
++          base_url: "https://api.deepseek.com.example.org/v1",
++          auth,
++        },
++      }),
++    ).rejects.toThrow("At least one model");
++    expect(fetchMock).toHaveBeenCalledTimes(1);
++  } finally {
++    fetchMock.mockRestore();
++  }
++});
+diff --git a/assistant/src/providers/inference/adapter-factory.ts b/assistant/src/providers/inference/adapter-factory.ts
+index 17fe2ef..817f8b8 100644
+--- a/assistant/src/providers/inference/adapter-factory.ts
++++ b/assistant/src/providers/inference/adapter-factory.ts
+@@ -59,8 +59,9 @@ import {
+   VELLUM_MANAGED_PROVIDER,
+ } from "../vellum-model-routing.js";
+ import { VercelAIGatewayProvider } from "../vercel-ai-gateway/client.js";
+-import type { ResolvedAuth } from "./auth.js";
++import type { ConnectionModel, ResolvedAuth } from "./auth.js";
+ import type { ProviderConnection } from "./auth.js";
++import { firstPartyModelProvider } from "../../api/constants/first-party-models.js";
+ import { effectiveConnectionAuth } from "./auth.js";
+ import { MissingCredentialGuardProvider } from "./missing-credential-guard.js";
+ import { resolveAuth } from "./resolve-auth.js";
+@@ -77,6 +78,7 @@ export interface AdapterCreateOpts {
+   /** When true, the OpenAI adapter targets the Codex subscription endpoint. */
+   codexSubscription?: boolean;
+   chatgptPlan?: boolean;
++  connectionModels?: ConnectionModel[] | null;
+ }
+ 
+ type AdapterFactory = (opts: AdapterCreateOpts) => Provider;
+@@ -179,11 +181,21 @@ const ADAPTER_FACTORIES: Record<string, AdapterFactory> = {
+     }),
+   // Keyless openai-compatible endpoints (e.g. LM Studio) ignore the key; the
+   // placeholder satisfies the OpenAI SDK, which requires a non-empty key.
+-  "openai-compatible": ({ apiKey, model, streamTimeoutMs, baseURL }) =>
++  "openai-compatible": ({
++    apiKey,
++    model,
++    streamTimeoutMs,
++    baseURL,
++    connectionModels,
++  }) =>
+     new OpenAIChatCompletionsProvider(apiKey || "not-needed", model, {
+       providerName: "openai-compatible",
+       providerLabel: "OpenAI-compatible",
+       streamTimeoutMs,
++      connectionModels,
++      ...(firstPartyModelProvider(baseURL) && {
++        outputTokenLimitField: "max_tokens",
++      }),
+       // Replay thinking as `reasoning_content` so DeepSeek-compatible
+       // thinking-mode endpoints accept follow-up requests that include tools.
+       assistantReasoningField: "reasoning_content",
+@@ -618,6 +630,7 @@ function buildConnectionAdapter(
+     useNativeWebSearch: opts.useNativeWebSearch ?? false,
+     codexSubscription: subscription && !chatgptPlan,
+     chatgptPlan,
++    connectionModels: connection.models,
+   });
+   if (!adapter) {
+     return null;
+diff --git a/assistant/src/providers/inference/auth.ts b/assistant/src/providers/inference/auth.ts
+index 58aa1ac..ef2d434 100644
+--- a/assistant/src/providers/inference/auth.ts
++++ b/assistant/src/providers/inference/auth.ts
+@@ -167,6 +167,8 @@ export const ConnectionModelSchema = z
+   .object({
+     id: z.string().min(1),
+     displayName: z.string().min(1).optional(),
++    contextWindowTokens: z.number().int().positive().optional(),
++    maxOutputTokens: z.number().int().positive().optional(),
+   })
+   .meta({ id: "ConnectionModel" });
+ export type ConnectionModel = z.infer<typeof ConnectionModelSchema>;
+diff --git a/assistant/src/providers/inference/model-discovery.ts b/assistant/src/providers/inference/model-discovery.ts
+new file mode 100644
+index 0000000..c203b95
+--- /dev/null
++++ b/assistant/src/providers/inference/model-discovery.ts
+@@ -0,0 +1,127 @@
++import { z } from "zod";
++
++import { firstPartyModelProvider } from "../../api/constants/first-party-models.js";
++import type { Auth, ConnectionModel } from "./auth.js";
++import { resolveAuth } from "./resolve-auth.js";
++
++const positiveInteger = z.number().int().positive().optional().catch(undefined);
++const deepSeekModelList = z.object({
++  data: z
++    .array(
++      z.object({
++        id: z.string().trim().min(1).max(256),
++        name: z.string().trim().min(1).max(256).optional().catch(undefined),
++        context_window: positiveInteger,
++        max_output_tokens: positiveInteger,
++      }),
++    )
++    .min(1)
++    .max(500),
++});
++
++// Published specs for the standard Z.ai API (docs.z.ai/guides/llm/glm-5.4,
++// docs.z.ai/guides/llm/glm-5.3, docs.z.ai/guides/vlm/glm-5.3-flash).
++const ZAI_MODELS: readonly ConnectionModel[] = [
++  {
++    id: "glm-5.4",
++    displayName: "GLM-5.4",
++    contextWindowTokens: 1_000_000,
++    maxOutputTokens: 131_072,
++  },
++  {
++    id: "glm-5.3",
++    displayName: "GLM-5.3",
++    contextWindowTokens: 1_000_000,
++    maxOutputTokens: 131_072,
++  },
++  {
++    id: "glm-5.3-flash",
++    displayName: "GLM-5.3-Flash",
++    contextWindowTokens: 1_000_000,
++    maxOutputTokens: 131_072,
++  },
++  {
++    id: "glm-5.3-flashx",
++    displayName: "GLM-5.3-FlashX",
++    contextWindowTokens: 1_000_000,
++    maxOutputTokens: 131_072,
++  },
++];
++
++type DiscoveryResult =
++  | { ok: true; models: ConnectionModel[] }
++  | { ok: false; message: string };
++
++export async function discoverConnectionModels(
++  auth: Auth,
++  baseUrl: string | null | undefined,
++  fetchImpl: typeof fetch = fetch,
++): Promise<DiscoveryResult> {
++  const provider = firstPartyModelProvider(baseUrl);
++  if (provider === null || auth.type !== "api_key") {
++    return {
++      ok: false,
++      message:
++        "Model discovery requires a DeepSeek or Z.ai standard API URL and key.",
++    };
++  }
++
++  const resolved = await resolveAuth(auth, "openai-compatible", { baseUrl });
++  if (!resolved.ok || resolved.resolved.kind !== "header") {
++    return {
++      ok: false,
++      message: "Save an API key for this connection before discovering models.",
++    };
++  }
++  if (provider === "zai") {
++    return { ok: true, models: [...ZAI_MODELS] };
++  }
++
++  try {
++    // DeepSeek documents this canonical catalog URL for both OpenAI base paths.
++    const response = await fetchImpl("https://api.deepseek.com/models", {
++      headers: resolved.resolved.headers,
++      redirect: "error",
++      signal: AbortSignal.timeout(10_000),
++    });
++    if (!response.ok) {
++      void response.body?.cancel();
++      return {
++        ok: false,
++        message:
++          "DeepSeek's model list returned HTTP " +
++          response.status +
++          ". Check the connection or enter model IDs manually.",
++      };
++    }
++    const parsed = deepSeekModelList.safeParse(await response.json());
++    if (!parsed.success) {
++      return {
++        ok: false,
++        message:
++          "DeepSeek returned an invalid or empty model catalog. Enter model IDs manually or try again.",
++      };
++    }
++
++    const models = new Map<string, ConnectionModel>();
++    for (const model of parsed.data.data) {
++      models.set(model.id, {
++        id: model.id,
++        displayName: model.name ?? model.id,
++        ...(model.context_window !== undefined && {
++          contextWindowTokens: model.context_window,
++        }),
++        ...(model.max_output_tokens !== undefined && {
++          maxOutputTokens: model.max_output_tokens,
++        }),
++      });
++    }
++    return { ok: true, models: [...models.values()] };
++  } catch {
++    return {
++      ok: false,
++      message:
++        "Could not read DeepSeek's model list. Enter model IDs manually or try again.",
++    };
++  }
++}
+diff --git a/assistant/src/providers/openai/chat-completions-provider.ts b/assistant/src/providers/openai/chat-completions-provider.ts
+index 870dad4..88c4699 100644
+--- a/assistant/src/providers/openai/chat-completions-provider.ts
++++ b/assistant/src/providers/openai/chat-completions-provider.ts
+@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
+ 
+ import OpenAI from "openai";
+ 
++import { connectionModelOutputCeiling } from "../../api/constants/first-party-models.js";
+ import { SYSTEM_PROMPT_CACHE_BOUNDARY } from "../../prompts/cache-boundary.js";
+ import { isAbortReason } from "../../util/abort-reasons.js";
+ import { ProviderError, type ProviderErrorReason } from "../../util/errors.js";
+@@ -11,6 +12,7 @@ import { extractRetryAfterMs } from "../../util/retry.js";
+ import { partialTagSuffix as sharedPartialTagSuffix } from "../../util/think-tag-stream.js";
+ import { clampProviderString } from "../content-block-size.js";
+ import { fileBlockToProviderText } from "../file-block-text.js";
++import type { ConnectionModel } from "../inference/auth.js";
+ import { requestSupportsInlineAudio } from "../inline-audio-support.js";
+ import {
+   isMalformedToolCallFinishReason,
+@@ -225,6 +227,7 @@ export interface OpenAIChatCompletionsProviderOptions {
+    *  `require_parameters` routes; see
+    *  {@link OpenAIChatCompletionsProvider.resolveOutputTokenLimitField}. */
+   outputTokenLimitField?: "max_completion_tokens" | "max_tokens";
++  connectionModels?: ConnectionModel[] | null;
+ }
+ 
+ const log = getLogger("chat-completions");
+@@ -872,6 +875,7 @@ export class OpenAIChatCompletionsProvider implements Provider {
+   private salvageXmlToolCalls: boolean;
+   private omitToolChoiceWhenReasoning: boolean;
+   private defaultToolChoiceAuto: boolean;
++  private readonly connectionModels?: ConnectionModel[] | null;
+   private outputTokenLimitField: "max_completion_tokens" | "max_tokens";
+ 
+   constructor(
+@@ -905,6 +909,7 @@ export class OpenAIChatCompletionsProvider implements Provider {
+     this.omitToolChoiceWhenReasoning =
+       options.omitToolChoiceWhenReasoning ?? false;
+     this.defaultToolChoiceAuto = options.defaultToolChoiceAuto ?? false;
++    this.connectionModels = options.connectionModels;
+     this.outputTokenLimitField =
+       options.outputTokenLimitField ?? "max_completion_tokens";
+   }
+@@ -963,8 +968,14 @@ export class OpenAIChatCompletionsProvider implements Provider {
+         };
+ 
+       if (maxTokens) {
+-        params[this.resolveOutputTokenLimitField(modelOverride ?? this.model)] =
+-          maxTokens;
++        const modelId = modelOverride ?? this.model;
++        const connectionModel = this.connectionModels?.find(
++          (model) => model.id === modelId,
++        );
++        params[this.resolveOutputTokenLimitField(modelId)] = Math.min(
++          maxTokens,
++          connectionModelOutputCeiling(connectionModel),
++        );
+       }
+ 
+       // Per-conversation prompt-cache key (OpenAI Chat Completions
+diff --git a/assistant/src/runtime/routes/inference-profiles-routes.ts b/assistant/src/runtime/routes/inference-profiles-routes.ts
+index dec4c58..05a390a 100644
+--- a/assistant/src/runtime/routes/inference-profiles-routes.ts
++++ b/assistant/src/runtime/routes/inference-profiles-routes.ts
+@@ -43,6 +43,7 @@ import { CHATGPT_SUBSCRIPTION_CONNECTION_NAME } from "../../providers/inference/
+ import { getDb } from "../../persistence/db-connection.js";
+ import {
+   catalogProviderForProfile,
++  resolveConnectionModel,
+   resolveEntryProviderKind,
+   writableProfileProviderIssue,
+ } from "../../providers/connection-resolution.js";
+@@ -313,7 +314,14 @@ function profileConfigIssue(record: Record<string, unknown>): {
+     }
+   }
+   if (typeof record.maxTokens === "number") {
+-    const budget = maxTokensBudgetIssue(provider, model, record.maxTokens);
++    const budget = maxTokensBudgetIssue(
++      provider,
++      model,
++      record.maxTokens,
++      typeof record.provider_connection === "string"
++        ? record.provider_connection
++        : undefined,
++    );
+     if (budget) {
+       return { code: budget.code, message: budget.message };
+     }
+@@ -331,7 +339,20 @@ function maxTokensBudgetIssue(
+   provider: string,
+   model: string,
+   maxTokens: number,
++  connectionName?: string | null,
+ ): ReturnType<typeof validateInferenceProfileConfig> {
++  const connectionModel = resolveConnectionModel(
++    provider,
++    model,
++    connectionName,
++  );
++  if (connectionModel) {
++    return validateInferenceProfileConfig({
++      maxTokens,
++      modelMaxOutputTokens: connectionModel.maxOutputTokens,
++      modelContextWindowTokens: connectionModel.contextWindowTokens,
++    });
++  }
+   const catalogProvider = catalogProviderForProfile(provider, model);
+   if (catalogProvider === null) {
+     return null;
+@@ -516,11 +537,17 @@ function assertSaneMaxTokens(
+   provider: string,
+   model: string,
+   maxTokens: number | undefined,
++  connectionName?: string | null,
+ ): void {
+   if (maxTokens === undefined) {
+     return;
+   }
+-  const issue = maxTokensBudgetIssue(provider, model, maxTokens);
++  const issue = maxTokensBudgetIssue(
++    provider,
++    model,
++    maxTokens,
++    connectionName,
++  );
+   if (issue) {
+     throw new BadRequestError(issue.message);
+   }
+@@ -615,7 +642,12 @@ async function handleCreateProfile({ body = {} }: RouteHandlerArgs) {
+     input.allowUnlisted ?? false,
+     input.connection,
+   );
+-  assertSaneMaxTokens(input.provider, input.model, input.maxTokens);
++  assertSaneMaxTokens(
++    input.provider,
++    input.model,
++    input.maxTokens,
++    input.connection,
++  );
+ 
+   const entry: Record<string, unknown> = {
+     ...fragmentFromBody(body as Record<string, unknown>),
+@@ -756,7 +788,8 @@ async function handleUpdateProfile({
+   if (
+     (input.maxTokens !== undefined ||
+       input.model !== undefined ||
+-      input.provider !== undefined) &&
++      input.provider !== undefined ||
++      input.connection !== undefined) &&
+     typeof nextProvider === "string" &&
+     typeof nextModel === "string"
+   ) {
+@@ -767,6 +800,7 @@ async function handleUpdateProfile({
+         (typeof existing.maxTokens === "number"
+           ? existing.maxTokens
+           : undefined),
++      nextConnection,
+     );
+   }
+ 
+diff --git a/assistant/src/runtime/routes/inference-provider-connection-routes.ts b/assistant/src/runtime/routes/inference-provider-connection-routes.ts
+index a1ba093..3c54560 100644
+--- a/assistant/src/runtime/routes/inference-provider-connection-routes.ts
++++ b/assistant/src/runtime/routes/inference-provider-connection-routes.ts
+@@ -10,6 +10,8 @@
+ 
+ import { z } from "zod";
+ 
++import { firstPartyModelProvider } from "../../api/constants/first-party-models.js";
++
+ import { getEffectiveProfilesForProvider } from "../../config/default-profile-catalog.js";
+ import {
+   getDefaultProviderFromConfig,
+@@ -46,6 +48,7 @@ import {
+   testInferenceConnection,
+ } from "../../providers/inference/endpoint-probe.js";
+ import { isChatgptPlanCredential } from "../../providers/openai/chatgpt-plan-identifiers.js";
++import { discoverConnectionModels } from "../../providers/inference/model-discovery.js";
+ import { PROVIDER_CATALOG } from "../../providers/model-catalog.js";
+ import {
+   isVellumManagedConnection,
+@@ -412,6 +415,20 @@ async function handleCreateConnection({ body = {} }: RouteHandlerArgs) {
+   }
+ 
+   const customFields = await parseCustomProviderFields(body, resolvedProvider);
++  if (
++    resolvedProvider === "openai-compatible" &&
++    !customFields.models?.length &&
++    firstPartyModelProvider(customFields.baseUrl)
++  ) {
++    const discovery = await discoverConnectionModels(
++      authResult.data,
++      customFields.baseUrl,
++    );
++    if (!discovery.ok) {
++      throw new BadRequestError(discovery.message);
++    }
++    customFields.models = discovery.models;
++  }
+ 
+   // Same event-loop turn as the write: no await separates this check from
+   // createConnection, so concurrent requests cannot both pass it.
+@@ -544,6 +561,39 @@ async function handleUpdateConnection({
+     );
+   }
+ 
++  if (body.discover_models === true) {
++    if (existing.provider !== "openai-compatible") {
++      throw new BadRequestError(
++        "Model discovery is available for OpenAI-compatible connections.",
++      );
++    }
++    const baseUrl =
++      customFields.baseUrl === undefined
++        ? existing.baseUrl
++        : customFields.baseUrl;
++    const discovery = await discoverConnectionModels(authResult.data, baseUrl);
++    if (!discovery.ok) {
++      throw new BadRequestError(discovery.message);
++    }
++    const current = getConnection(getDb(), name);
++    if (!current || JSON.stringify(current) !== JSON.stringify(existing)) {
++      throw new ConflictError(
++        "This connection changed during discovery. Reload it and try again.",
++      );
++    }
++    // Retain saved IDs on refresh so existing profiles and manual choices
++    // remain selectable. Discovered metadata wins for matching model IDs.
++    const models = new Map(
++      (baseUrl === existing.baseUrl ? existing.models : null)?.map(
++        (model) => [model.id, model] as const,
++      ),
++    );
++    for (const model of discovery.models) {
++      models.set(model.id, model);
++    }
++    customFields.models = [...models.values()];
++  }
++
+   // Only a CHANGED label is validated: keeping a stored label — whatever it
+   // is — must never block unrelated edits (key rotation, models).
+   // Labels compare trimmed, the same normalization the identity check
+@@ -831,6 +881,7 @@ export const ROUTES: RouteDefinition[] = [
+       label: z.string().min(1).nullable().optional(),
+       base_url: z.string().url().nullable().optional(),
+       models: z.array(ConnectionModelSchema).nullable().optional(),
++      discover_models: z.boolean().optional(),
+     }),
+     responseBody: savedConnectionResponseSchema,
+     additionalResponses: {
+diff --git a/clients/web/src/domains/settings/ai/profile-advanced-params.tsx b/clients/web/src/domains/settings/ai/profile-advanced-params.tsx
+index f852d17..61953b9 100644
+--- a/clients/web/src/domains/settings/ai/profile-advanced-params.tsx
++++ b/clients/web/src/domains/settings/ai/profile-advanced-params.tsx
+@@ -1,5 +1,10 @@
+ import { useState } from "react";
+ 
++import {
++  connectionModelInputCeiling,
++  connectionModelOutputCeiling,
++} from "@vellumai/assistant-api";
++
+ import { Button } from "@vellumai/design-library/components/button";
+ import { Input } from "@vellumai/design-library/components/input";
+ import { SegmentControl } from "@vellumai/design-library/components/segment-control";
+@@ -59,6 +64,7 @@ interface ProfileAdvancedParamsProps {
+   selectedModel: {
+     maxOutputTokens?: number;
+     contextWindowTokens?: number;
++    contextIncludesOutput?: boolean;
+   } | null;
+   /**
+    * Resolved `llm.default.maxTokens` from the loaded config — the output
+@@ -288,10 +294,17 @@ export function ProfileAdvancedParams({
+   // schema defaults — 64000 / 200000 — when the config omits them). Each is
+   // clamped to its model ceiling so the displayed default never advertises a
+   // budget the model can't honor.
+-  const maxOutputCeiling =
+-    selectedModel?.maxOutputTokens ?? DEFAULT_MAX_OUTPUT_TOKENS;
++  const maxOutputCeiling = selectedModel?.contextIncludesOutput
++    ? connectionModelOutputCeiling(selectedModel)
++    : (selectedModel?.maxOutputTokens ?? DEFAULT_MAX_OUTPUT_TOKENS);
+   const contextWindowCeiling =
+-    selectedModel?.contextWindowTokens ?? DEFAULT_CONTEXT_WINDOW_BUDGET_TOKENS;
++    (selectedModel?.contextIncludesOutput
++      ? connectionModelInputCeiling(
++          selectedModel,
++          maxTokens ?? defaultMaxOutputTokens ?? DEFAULT_MAX_OUTPUT_TOKENS,
++        )
++      : selectedModel?.contextWindowTokens) ??
++    DEFAULT_CONTEXT_WINDOW_BUDGET_TOKENS;
+   const resolvedMaxOutputDefault = Math.min(
+     defaultMaxOutputTokens ?? DEFAULT_MAX_OUTPUT_TOKENS,
+     maxOutputCeiling,
+diff --git a/clients/web/src/domains/settings/ai/provider-create-form.tsx b/clients/web/src/domains/settings/ai/provider-create-form.tsx
+index 86d44a2..bf7424d 100644
+--- a/clients/web/src/domains/settings/ai/provider-create-form.tsx
++++ b/clients/web/src/domains/settings/ai/provider-create-form.tsx
+@@ -2,6 +2,7 @@ import { useMemo, useRef, useState, type ReactNode } from "react";
+ import { createPortal } from "react-dom";
+ 
+ import { useQueryClient } from "@tanstack/react-query";
++import { firstPartyModelProvider } from "@vellumai/assistant-api";
+ import { Button } from "@vellumai/design-library/components/button";
+ import { Disclosure } from "@vellumai/design-library/components/disclosure";
+ import { Select } from "@vellumai/design-library/components/select";
+@@ -164,6 +165,9 @@ export function ProviderCreateForm({
+   const isOpenAICompatible = provider === "openai-compatible";
+   const allowsCustomBaseUrl = providerAllowsCustomBaseUrl(provider);
+   const persistsConnectionModels = providerPersistsConnectionModels(provider);
++  const discoveryProvider = isOpenAICompatible
++    ? firstPartyModelProvider(baseUrl.trim())
++    : null;
+   const connectionProviderOptions = useMemo<
+     Array<ConnectionProvider | "chatgpt">
+   >(() => {
+@@ -378,9 +382,7 @@ export function ProviderCreateForm({
+               i18nKey="providerCreateForm.displayNameLabel"
+               ns="settings"
+               components={{
+-                optional: (
+-                  <span className="text-[var(--content-disabled)]" />
+-                ),
++                optional: <span className="text-[var(--content-disabled)]" />,
+               }}
+             />
+           </label>
+@@ -548,7 +550,13 @@ export function ProviderCreateForm({
+             as="p"
+             className="text-[var(--content-tertiary)]"
+           >
+-            {t("providerCreateForm.modelsHint")}
++            {t(
++              discoveryProvider === "deepseek"
++                ? "providerCreateForm.deepSeekModelsHint"
++                : discoveryProvider === "zai"
++                  ? "providerCreateForm.zaiModelsHint"
++                  : "providerCreateForm.modelsHint",
++            )}
+           </Typography>
+         </div>
+       )}
+diff --git a/clients/web/src/domains/settings/ai/provider-editor-content.tsx b/clients/web/src/domains/settings/ai/provider-editor-content.tsx
+index 4bff3d0..8e014ff 100644
+--- a/clients/web/src/domains/settings/ai/provider-editor-content.tsx
++++ b/clients/web/src/domains/settings/ai/provider-editor-content.tsx
+@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from "react";
+ import { createPortal } from "react-dom";
+ 
+ import { useQueryClient } from "@tanstack/react-query";
++import { firstPartyModelProvider } from "@vellumai/assistant-api";
+ import { Button } from "@vellumai/design-library/components/button";
+ import { Input } from "@vellumai/design-library/components/input";
+ import { Modal } from "@vellumai/design-library/components/modal";
+@@ -113,6 +114,10 @@ export function ProviderEditorContent({
+   const isOpenAICompatible = provider === "openai-compatible";
+   const allowsCustomBaseUrl = providerAllowsCustomBaseUrl(provider);
+   const persistsConnectionModels = providerPersistsConnectionModels(provider);
++  const canDiscoverModels =
++    isOpenAICompatible &&
++    authType === "api_key" &&
++    firstPartyModelProvider(baseUrl.trim()) !== null;
+ 
+   const [apiKeyValue, setApiKeyValue] = useState("");
+   const [isSavingKey, setIsSavingKey] = useState(false);
+@@ -186,7 +191,7 @@ export function ProviderEditorContent({
+       : null;
+   const canSave = name.trim().length > 0 && nameConflict === null;
+ 
+-  async function handleSave() {
++  async function handleSave(discoverModels = false) {
+     if (!canSave) {
+       return;
+     }
+@@ -261,14 +266,22 @@ export function ProviderEditorContent({
+         ...(allowsCustomBaseUrl && {
+           base_url: baseUrl.trim() || null,
+         }),
+-        ...(persistsConnectionModels && {
+-          models: connectionModels.trim()
+-            ? connectionModels
+-                .split(",")
+-                .map((id) => ({ id: id.trim() }))
+-                .filter((m) => m.id)
+-            : null,
+-        }),
++        ...(discoverModels && { discover_models: true }),
++        ...(persistsConnectionModels &&
++          !discoverModels && {
++            models: connectionModels.trim()
++              ? connectionModels
++                  .split(",")
++                  .map((id) => id.trim())
++                  .filter(Boolean)
++                  .map(
++                    (id) =>
++                      (baseUrl.trim() === connection?.baseUrl
++                        ? connection?.models?.find((model) => model.id === id)
++                        : undefined) ?? { id },
++                  )
++              : null,
++          }),
+       };
+       const {
+         data: updated,
+@@ -429,6 +442,15 @@ export function ProviderEditorContent({
+             >
+               {t("providerEditorContent.modelsHint")}
+             </Typography>
++            {canDiscoverModels && (
++              <Button
++                variant="outlined"
++                disabled={!canSave || saving || isSavingKey}
++                onClick={() => void handleSave(true)}
++              >
++                {t("providerEditorContent.discoverModels")}
++              </Button>
++            )}
+           </div>
+         )}
+ 
+@@ -498,7 +520,9 @@ export function ProviderEditorContent({
+   return (
+     <Modal.Content size="md">
+       <Modal.Header>
+-        <Modal.Title>{t("providerEditorContent.editProviderTitle")}</Modal.Title>
++        <Modal.Title>
++          {t("providerEditorContent.editProviderTitle")}
++        </Modal.Title>
+         <Modal.Description>
+           {connection
+             ? t("providerEditorContent.editingConnection", {
+diff --git a/clients/web/src/domains/settings/ai/use-profile-editor.ts b/clients/web/src/domains/settings/ai/use-profile-editor.ts
+index e4f0819..89bc4aa 100644
+--- a/clients/web/src/domains/settings/ai/use-profile-editor.ts
++++ b/clients/web/src/domains/settings/ai/use-profile-editor.ts
+@@ -69,8 +69,13 @@ import { badRequestMessage } from "@/utils/api-errors";
+  * the daemon's own `validateInferenceProfileConfig` (shared via
+  * assistant-api) so the two paths cannot drift; only the copy is local.
+  */
++type SelectedModel = Pick<LlmCatalogModel, "id" | "displayName"> &
++  Partial<Pick<LlmCatalogModel, "contextWindowTokens" | "maxOutputTokens">> & {
++    contextIncludesOutput?: boolean;
++  };
++
+ function maxTokensBudgetError(
+-  catalogModel: LlmCatalogModel,
++  catalogModel: SelectedModel,
+   maxTokens: number,
+ ): string | null {
+   const issue = validateInferenceProfileConfig({
+@@ -152,7 +157,7 @@ export interface ProfileEditor {
+   thinkingLevel: GeminiThinkingLevel | typeof THINKING_LEVEL_INHERIT;
+ 
+   visibility: ProfileParamVisibility;
+-  selectedModel: LlmCatalogModel | null;
++  selectedModel: SelectedModel | null;
+   defaultMaxOutputTokens: number | undefined;
+   defaultContextWindowMaxInputTokens: number | undefined;
+   effectiveConnections: ProviderConnection[];
+@@ -345,15 +350,6 @@ export function useProfileEditor({
+   );
+   const nativeModel = routedModel?.model ?? model;
+ 
+-  const selectedModel = useMemo(
+-    () =>
+-      provider
+-        ? (getModelsForProvider(provider).find((m) => m.id === nativeModel) ??
+-          null)
+-        : null,
+-    [provider, nativeModel],
+-  );
+-
+   // The advanced-param defaults a profile inherits when it omits an override
+   // live on `llm.default`, not on the profile fragment the editor edits.
+   const { data: config } = useQuery({
+@@ -413,6 +409,44 @@ export function useProfileEditor({
+     [provider, effectiveConnections, providerConnection],
+   );
+ 
++  const selectedModel = useMemo<SelectedModel | null>(() => {
++    if (provider === OPENAI_COMPATIBLE_PROVIDER) {
++      const connection = providerConnection
++        ? availableConnectionsForProvider.find(
++            (candidate) => candidate.name === providerConnection,
++          )
++        : availableConnectionsForProvider.length === 1
++          ? availableConnectionsForProvider[0]
++          : undefined;
++      const entry = connection?.models?.find(
++        (candidate) => candidate.id === nativeModel,
++      );
++      if (
++        entry &&
++        (entry.contextWindowTokens !== undefined ||
++          entry.maxOutputTokens !== undefined)
++      ) {
++        return {
++          id: entry.id,
++          displayName: entry.displayName ?? entry.id,
++          contextWindowTokens: entry.contextWindowTokens,
++          maxOutputTokens: entry.maxOutputTokens,
++          contextIncludesOutput: entry.contextWindowTokens !== undefined,
++        };
++      }
++    }
++    return provider
++      ? (getModelsForProvider(provider).find(
++          (candidate) => candidate.id === nativeModel,
++        ) ?? null)
++      : null;
++  }, [
++    availableConnectionsForProvider,
++    nativeModel,
++    provider,
++    providerConnection,
++  ]);
++
+   // Saved binding no longer points at any known connection. The save handler
+   // auto-clears it; the provider section surfaces a warning to the user.
+   const connectionNotFound =
+diff --git a/clients/web/src/i18n/locales/en/settings.json b/clients/web/src/i18n/locales/en/settings.json
+index c6d0243..8b2ee12 100644
+--- a/clients/web/src/i18n/locales/en/settings.json
++++ b/clients/web/src/i18n/locales/en/settings.json
+@@ -1664,6 +1664,8 @@
+     "failedSaveProvider": "Failed to save provider. Please try again.",
+     "localEndpointHint": "Leave the key empty for local endpoints - they connect keyless.",
+     "modelsHint": "Comma-separated model identifiers exposed by your endpoint.",
++    "deepSeekModelsHint": "Leave blank to load models and token limits from DeepSeek when you save.",
++    "zaiModelsHint": "Leave blank to load the models and limits published by Z.ai when you save.",
+     "modelsLabel": "Models",
+     "modelsPlaceholder": "model-1, model-2",
+     "nameLabel": "Name",
+@@ -1708,6 +1710,7 @@
+     "failedSaveApiKey": "Failed to save API key. Please try again.",
+     "failedSaveProvider": "Failed to save provider. Please try again.",
+     "modelsHint": "Comma-separated model identifiers exposed by your endpoint.",
++    "discoverModels": "Save and discover models",
+     "modelsLabel": "Models",
+     "modelsPlaceholder": "model-1, model-2",
+     "nothingToEdit": "Nothing to edit. Close and try again.",

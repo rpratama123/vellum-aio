@@ -26,7 +26,11 @@ RUN bun install --frozen-lockfile --ignore-scripts --filter='./cli' --filter='./
 COPY patches/*.patch /tmp/vellum-patches/
 RUN git apply /tmp/vellum-patches/firefox-request-body.patch && \
     git apply /tmp/vellum-patches/chatgpt-model-catalog.patch && \
-    git apply /tmp/vellum-patches/chatgpt-plan-discovery.patch
+    git apply /tmp/vellum-patches/chatgpt-plan-discovery.patch && \
+    git apply /tmp/vellum-patches/first-party-model-discovery.patch && \
+    git apply /tmp/vellum-patches/provider-catalog-status.patch
+WORKDIR /opt/vellum/assistant
+RUN ln -s bun /usr/local/bin/bunx && bun run generate:openapi
 WORKDIR /opt/vellum/clients/web
 RUN bun run openapi-ts && VITE_PLATFORM_MODE=false VITE_APP_VERSION=0.12.7 bun run build
 WORKDIR /opt/vellum

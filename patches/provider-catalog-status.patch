@@ -1,0 +1,1722 @@
+diff --git a/assistant/src/persistence/migrations/387-provider-connection-diagnostics.ts b/assistant/src/persistence/migrations/387-provider-connection-diagnostics.ts
+new file mode 100644
+index 0000000..f796dfc
+--- /dev/null
++++ b/assistant/src/persistence/migrations/387-provider-connection-diagnostics.ts
+@@ -0,0 +1,15 @@
++import { type DrizzleDb, getSqliteFrom } from "../db-connection.js";
++
++export function migrateProviderConnectionDiagnostics(
++  database: DrizzleDb,
++): void {
++  const raw = getSqliteFrom(database);
++  const column = raw
++    .query(
++      "SELECT name FROM pragma_table_info('provider_connections') WHERE name = 'diagnostics'",
++    )
++    .get();
++  if (!column) {
++    raw.exec("ALTER TABLE provider_connections ADD COLUMN diagnostics TEXT");
++  }
++}
+diff --git a/assistant/src/persistence/schema/inference.ts b/assistant/src/persistence/schema/inference.ts
+index 03b1aa9..52d9c79 100644
+--- a/assistant/src/persistence/schema/inference.ts
++++ b/assistant/src/persistence/schema/inference.ts
+@@ -18,6 +18,7 @@ export const providerConnections = sqliteTable(
+     label: text("label"),
+     baseUrl: text("base_url"),
+     models: text("models"),
++    diagnostics: text("diagnostics"),
+     createdAt: integer("created_at").notNull(),
+     updatedAt: integer("updated_at").notNull(),
+   },
+diff --git a/assistant/src/persistence/steps.ts b/assistant/src/persistence/steps.ts
+index 2c35975..e475477 100644
+--- a/assistant/src/persistence/steps.ts
++++ b/assistant/src/persistence/steps.ts
+@@ -497,6 +497,7 @@ import { migrateNormalizeOpencodeHostConnections } from "./migrations/383-normal
+ import { migrateAddDocumentRevision } from "./migrations/384-add-document-revision.js";
+ import { migrateCreateDocumentRevisions } from "./migrations/385-create-document-revisions.js";
+ import { migrateConversationsLastReopenedAt } from "./migrations/386-conversations-last-reopened-at.js";
++import { migrateProviderConnectionDiagnostics } from "./migrations/387-provider-connection-diagnostics.js";
+ import type { MigrationStep } from "./migrations/run-migrations.js";
+ 
+ export const migrationSteps: MigrationStep[] = [
+@@ -1667,4 +1668,9 @@ export const migrationSteps: MigrationStep[] = [
+   migrateAddDocumentRevision,
+   migrateCreateDocumentRevisions,
+   migrateConversationsLastReopenedAt,
++  {
++    name: "migrateProviderConnectionDiagnostics",
++    run: migrateProviderConnectionDiagnostics,
++    dependsOn: ["migrateCreateProviderConnections"],
++  },
+ ];
+diff --git a/assistant/src/providers/inference/__tests__/model-discovery.test.ts b/assistant/src/providers/inference/__tests__/model-discovery.test.ts
+index 7387cc2..322294a 100644
+--- a/assistant/src/providers/inference/__tests__/model-discovery.test.ts
++++ b/assistant/src/providers/inference/__tests__/model-discovery.test.ts
+@@ -21,6 +21,10 @@ const update = ROUTES.find(
+   (route) => route.operationId === "inference_provider_connections_update",
+ )!.handler;
+ 
++const testModel = ROUTES.find(
++  (route) => route.operationId === "inference_provider_connections_test_model",
++)!.handler;
++
+ function mockProviderFetch(
+   implementation: (
+     ...args: Parameters<typeof fetch>
+@@ -62,19 +66,17 @@ test("imports authenticated DeepSeek models and retains saved entries on refresh
+       },
+     ],
+   });
+-  const fetchMock = mockProviderFetch(
+-    async (url, init) => {
+-      if (url === "https://api.deepseek.com/models") {
+-        expect(new Headers(init?.headers).get("Authorization")).toBe(
+-          "Bearer fixture-key",
+-        );
+-        expect(init?.redirect).toBe("error");
+-        return result.clone();
+-      }
+-      expect(url).toBe("https://api.deepseek.com/v1/chat/completions");
+-      return Response.json({});
+-    },
+-  );
++  const fetchMock = mockProviderFetch(async (url, init) => {
++    if (url === "https://api.deepseek.com/models") {
++      expect(new Headers(init?.headers).get("Authorization")).toBe(
++        "Bearer fixture-key",
++      );
++      expect(init?.redirect).toBe("error");
++      return result.clone();
++    }
++    expect(url).toBe("https://api.deepseek.com/v1/chat/completions");
++    return Response.json({});
++  });
+   try {
+     const name = "deepseek-fixture";
+     await create({
+@@ -92,8 +94,15 @@ test("imports authenticated DeepSeek models and retains saved entries on refresh
+         displayName: "DeepSeek Flash",
+         contextWindowTokens: 1_048_576,
+         maxOutputTokens: 393_216,
++        catalogSource: "live",
+       },
+     ]);
++    const firstCatalog = getConnection(getDb(), name)?.diagnostics?.catalog;
++    expect(firstCatalog).toMatchObject({
++      source: "live",
++      lastSuccessAt: expect.any(Number),
++      offeredModelIds: ["deepseek-flash"],
++    });
+ 
+     result = Response.json({
+       data: [{ id: "new-model", context_window: "unknown" }],
+@@ -105,24 +114,48 @@ test("imports authenticated DeepSeek models and retains saved entries on refresh
+       "new-model",
+     ]);
+     expect(saved?.[1]?.contextWindowTokens).toBeUndefined();
++    const lastGood = getConnection(getDb(), name)?.diagnostics?.catalog;
++    expect(lastGood?.offeredModelIds).toEqual(["new-model"]);
+ 
+     result = Response.json({}, { status: 401 });
+     await expect(
+       update({ pathParams: { name }, body: { discover_models: true } }),
+     ).rejects.toThrow("HTTP 401");
+-    expect(getConnection(getDb(), name)?.models).toEqual(saved);
++    const retained = getConnection(getDb(), name);
++    expect(retained?.models).toEqual(saved);
++    expect(retained?.diagnostics?.catalog).toMatchObject({
++      lastSuccessAt: lastGood?.lastSuccessAt,
++      offeredModelIds: ["new-model"],
++      failure: { code: "authentication", status: 401 },
++    });
++    expect(fetchMock).toHaveBeenCalledTimes(3);
++
++    result = Response.json({ data: [{ id: "deepseek-flash" }] });
++    await update({ pathParams: { name }, body: { discover_models: true } });
++    expect(
++      getConnection(getDb(), name)?.diagnostics?.catalog?.failure,
++    ).toBeUndefined();
+   } finally {
+     fetchMock.mockRestore();
+   }
+ });
+ 
+ test("uses the published Z.ai preset and keeps model IDs manual for unrelated endpoints", async () => {
+-  const fetchMock = mockProviderFetch(
+-    async (url) => {
+-      expect(url).toBe("https://api.z.ai/api/paas/v4/chat/completions");
+-      return Response.json({});
+-    },
+-  );
++  let testResponse = Response.json({
++    choices: [{ message: { role: "assistant" } }],
++  });
++  const fetchMock = mockProviderFetch(async (url, init) => {
++    expect(url).toBe("https://api.z.ai/api/paas/v4/chat/completions");
++    expect(new Headers(init?.headers).get("Authorization")).toBe(
++      "Bearer fixture-key",
++    );
++    expect(init?.redirect).toBe("error");
++    expect(JSON.parse(String(init?.body))).toMatchObject({
++      model: "glm-5.3",
++      max_tokens: 64,
++    });
++    return testResponse.clone();
++  });
+   try {
+     const name = "zai-fixture";
+     await create({
+@@ -138,7 +171,14 @@ test("uses the published Z.ai preset and keeps model IDs manual for unrelated en
+       id: "glm-5.4",
+       contextWindowTokens: 1_000_000,
+       maxOutputTokens: 131_072,
++      catalogSource: "preset",
+     });
++    expect(getConnection(getDb(), name)?.diagnostics?.catalog?.source).toBe(
++      "preset",
++    );
++    expect(
++      getConnection(getDb(), name)?.diagnostics?.catalog?.lastSuccessAt,
++    ).toBeUndefined();
+ 
+     await expect(
+       create({
+@@ -151,7 +191,38 @@ test("uses the published Z.ai preset and keeps model IDs manual for unrelated en
+         },
+       }),
+     ).rejects.toThrow("At least one model");
+-    expect(fetchMock).toHaveBeenCalledTimes(1);
++    expect(fetchMock).toHaveBeenCalledTimes(0);
++    await expect(
++      testModel({ pathParams: { name }, body: { model: "missing-model" } }),
++    ).rejects.toThrow("Select a saved model");
++
++    const request = { pathParams: { name }, body: { model: "glm-5.3" } };
++    await testModel(request);
++    expect(getConnection(getDb(), name)?.diagnostics?.lastModelTest).toEqual({
++      modelId: "glm-5.3",
++      testedAt: expect.any(Number),
++    });
++
++    testResponse = Response.json({}, { status: 429 });
++    await testModel(request);
++    expect(
++      getConnection(getDb(), name)?.diagnostics?.lastModelTest?.failure,
++    ).toEqual({
++      code: "rate_limit",
++      status: 429,
++    });
++
++    testResponse = new Response("<html>proxy login</html>");
++    await testModel(request);
++    expect(
++      getConnection(getDb(), name)?.diagnostics?.lastModelTest?.failure?.code,
++    ).toBe("invalid_response");
++
++    await update({ pathParams: { name }, body: { reset_model_test: true } });
++    const saved = getConnection(getDb(), name);
++    expect(saved?.diagnostics?.lastModelTest).toBeUndefined();
++    expect(saved?.diagnostics?.catalog?.source).toBe("preset");
++    expect(fetchMock).toHaveBeenCalledTimes(3);
+   } finally {
+     fetchMock.mockRestore();
+   }
+diff --git a/assistant/src/providers/inference/auth.ts b/assistant/src/providers/inference/auth.ts
+index ef2d434..70869f9 100644
+--- a/assistant/src/providers/inference/auth.ts
++++ b/assistant/src/providers/inference/auth.ts
+@@ -169,6 +169,7 @@ export const ConnectionModelSchema = z
+     displayName: z.string().min(1).optional(),
+     contextWindowTokens: z.number().int().positive().optional(),
+     maxOutputTokens: z.number().int().positive().optional(),
++    catalogSource: z.enum(["live", "preset"]).optional(),
+   })
+   .meta({ id: "ConnectionModel" });
+ export type ConnectionModel = z.infer<typeof ConnectionModelSchema>;
+@@ -223,6 +224,54 @@ export const PROVIDERS_ALLOWING_CUSTOM_BASE_URL: ReadonlySet<string> = new Set([
+ // Full connection shape used by CRUD layer
+ // ---------------------------------------------------------------------------
+ 
++export const ProviderRequestFailureSchema = z
++  .object({
++    code: z.enum([
++      "missing_key",
++      "authentication",
++      "access",
++      "billing",
++      "rate_limit",
++      "not_found",
++      "upstream",
++      "invalid_response",
++      "timeout",
++      "network",
++      "request",
++    ]),
++    status: z.number().int().optional(),
++  })
++  .meta({ id: "ProviderRequestFailure" });
++export type ProviderRequestFailure = z.infer<
++  typeof ProviderRequestFailureSchema
++>;
++
++export const ProviderModelTestSchema = z
++  .object({
++    modelId: z.string(),
++    testedAt: z.number().int(),
++    failure: ProviderRequestFailureSchema.optional(),
++  })
++  .meta({ id: "ProviderModelTest" });
++
++export const ProviderConnectionDiagnosticsSchema = z
++  .object({
++    catalog: z
++      .object({
++        source: z.enum(["live", "preset", "manual"]).optional(),
++        lastSuccessAt: z.number().int().optional(),
++        lastAttemptAt: z.number().int().optional(),
++        offeredModelIds: z.array(z.string()).optional(),
++        failure: ProviderRequestFailureSchema.optional(),
++      })
++      .optional(),
++    lastModelTest: ProviderModelTestSchema.optional(),
++  })
++  .meta({ id: "ProviderConnectionDiagnostics" });
++export type ProviderConnectionDiagnostics = z.infer<
++  typeof ProviderConnectionDiagnosticsSchema
++>;
++
+ export const ProviderConnectionSchema = z
+   .object({
+     name: z.string().min(1),
+@@ -231,6 +280,7 @@ export const ProviderConnectionSchema = z
+     label: z.string().min(1).nullable(),
+     baseUrl: z.string().url().nullable(),
+     models: z.array(ConnectionModelSchema).nullable(),
++    diagnostics: ProviderConnectionDiagnosticsSchema.nullish(),
+     createdAt: z.number().int(),
+     updatedAt: z.number().int(),
+     /**
+diff --git a/assistant/src/providers/inference/connections.ts b/assistant/src/providers/inference/connections.ts
+index 7150f20..52f6a69 100644
+--- a/assistant/src/providers/inference/connections.ts
++++ b/assistant/src/providers/inference/connections.ts
+@@ -21,6 +21,8 @@ import {
+   type ConnectionProvider,
+   ConnectionProviderSchema,
+   type ProviderConnection,
++  type ProviderConnectionDiagnostics,
++  ProviderConnectionDiagnosticsSchema,
+   PROVIDERS_REQUIRING_BASE_URL_AND_MODELS,
+   VALID_CONNECTION_PROVIDERS,
+ } from "./auth.js";
+@@ -77,6 +79,22 @@ function parseModelsColumn(raw: string | null): ConnectionModel[] | null {
+   }
+ }
+ 
++function parseDiagnostics(
++  raw: string | null,
++): ProviderConnectionDiagnostics | null {
++  if (!raw) {
++    return null;
++  }
++  try {
++    const parsed = ProviderConnectionDiagnosticsSchema.safeParse(
++      JSON.parse(raw),
++    );
++    return parsed.success ? parsed.data : null;
++  } catch {
++    return null;
++  }
++}
++
+ // ---------------------------------------------------------------------------
+ // Read
+ // ---------------------------------------------------------------------------
+@@ -110,6 +128,7 @@ export function listConnections(
+         label: row.label ?? null,
+         baseUrl: row.baseUrl ?? null,
+         models: parseModelsColumn(row.models),
++        diagnostics: parseDiagnostics(row.diagnostics),
+         isManaged: isManagedRow({ ...row, provider: provider.data, auth }),
+       },
+     ];
+@@ -144,6 +163,7 @@ export function getConnection(
+     label: row.label ?? null,
+     baseUrl: row.baseUrl ?? null,
+     models: parseModelsColumn(row.models),
++    diagnostics: parseDiagnostics(row.diagnostics),
+     isManaged: isManagedRow({ ...row, provider: provider.data, auth }),
+   };
+ }
+@@ -159,6 +179,7 @@ export type CreateConnectionInput = {
+   label?: string | null;
+   baseUrl?: string | null;
+   models?: ConnectionModel[] | null;
++  diagnostics?: ProviderConnectionDiagnostics | null;
+ };
+ 
+ export type UpdateConnectionInput = {
+@@ -174,6 +195,7 @@ export type UpdateConnectionInput = {
+   label?: string | null;
+   baseUrl?: string | null;
+   models?: ConnectionModel[] | null;
++  diagnostics?: ProviderConnectionDiagnostics | null;
+ };
+ 
+ export type ConnectionCreateError =
+@@ -245,6 +267,7 @@ export function createConnection(
+       label,
+       baseUrl,
+       models: models === null ? null : JSON.stringify(models),
++      diagnostics: input.diagnostics ? JSON.stringify(input.diagnostics) : null,
+       createdAt: now,
+       updatedAt: now,
+     })
+@@ -263,6 +286,7 @@ export function createConnection(
+       label,
+       baseUrl,
+       models,
++      ...(input.diagnostics && { diagnostics: input.diagnostics }),
+       createdAt: now,
+       updatedAt: now,
+       isManaged: isManagedRow({ name: input.name, provider, auth }),
+@@ -302,6 +326,12 @@ export function updateConnection(
+     input.baseUrl !== undefined ? input.baseUrl : existing.baseUrl;
+   const nextModels =
+     input.models !== undefined ? input.models : existing.models;
++  const diagnostics =
++    input.diagnostics !== undefined
++      ? input.diagnostics
++      : nextBaseUrl === existing.baseUrl
++        ? existing.diagnostics
++        : null;
+ 
+   if (PROVIDERS_REQUIRING_BASE_URL_AND_MODELS.has(nextProvider)) {
+     if (!nextBaseUrl) {
+@@ -320,6 +350,7 @@ export function updateConnection(
+     label?: string | null;
+     baseUrl?: string | null;
+     models?: string | null;
++    diagnostics?: string | null;
+   } = { auth: JSON.stringify(auth), updatedAt: now };
+   if (input.provider !== undefined) {
+     setClause.provider = input.provider;
+@@ -335,6 +366,10 @@ export function updateConnection(
+       input.models === null ? null : JSON.stringify(input.models);
+   }
+ 
++  if (diagnostics !== existing.diagnostics) {
++    setClause.diagnostics = diagnostics ? JSON.stringify(diagnostics) : null;
++  }
++
+   db.update(providerConnections)
+     .set(setClause)
+     .where(eq(providerConnections.name, name))
+@@ -352,6 +387,7 @@ export function updateConnection(
+       label: input.label !== undefined ? input.label : existing.label,
+       baseUrl: nextBaseUrl,
+       models: nextModels,
++      diagnostics,
+       updatedAt: now,
+       isManaged: isManagedRow({ name, provider: nextProvider, auth }),
+     },
+diff --git a/assistant/src/providers/inference/endpoint-probe.ts b/assistant/src/providers/inference/endpoint-probe.ts
+index 94a6a12..c5eedc7 100644
+--- a/assistant/src/providers/inference/endpoint-probe.ts
++++ b/assistant/src/providers/inference/endpoint-probe.ts
+@@ -9,6 +9,7 @@
+ 
+ import { z } from "zod";
+ 
++import { firstPartyModelProvider } from "../../api/constants/first-party-models.js";
+ import { getLogger } from "../../util/logger.js";
+ import {
+   OPENCODE_RESPONSES_ONLY_MODELS,
+@@ -30,7 +31,9 @@ export const EndpointCheckSchema = z
+     ok: z.boolean(),
+     status: z.number().int().optional(),
+     resolved_url: z.string(),
+-    error_class: z.enum(["http_error", "timeout", "network"]).optional(),
++    error_class: z
++      .enum(["http_error", "timeout", "network", "invalid_response"])
++      .optional(),
+     /** Human-readable warning, present when `ok` is false. */
+     hint: z.string().optional(),
+   })
+@@ -38,6 +41,12 @@ export const EndpointCheckSchema = z
+ 
+ export type EndpointCheck = z.infer<typeof EndpointCheckSchema>;
+ 
++const chatCompletion = z.object({
++  choices: z
++    .array(z.object({ message: z.object({ role: z.literal("assistant") }) }))
++    .min(1),
++});
++
+ function hintForStatus(status: number): string {
+   if (status === 404) {
+     return "The endpoint returned 404 for a test request: check the base path for this provider (e.g. NVIDIA needs /v1, OpenRouter needs /api/v1). Some providers gate requests behind auth, so this may be a false alarm.";
+@@ -64,8 +73,9 @@ export async function testInferenceConnection(
+     models?: ConnectionModel[] | null;
+   },
+   fetchImpl: typeof fetch = fetch,
++  selectedModel?: string,
+ ): Promise<EndpointCheck | null> {
+-  const model = connection.models?.[0]?.id;
++  const model = selectedModel ?? connection.models?.[0]?.id;
+   if (!connection.baseUrl || !model) {
+     return null;
+   }
+@@ -104,12 +114,27 @@ export async function testInferenceConnection(
+           : {
+               model,
+               messages: [{ role: "user", content: "ping" }],
+-              max_tokens: 1,
++              ...(selectedModel && !firstPartyModelProvider(connection.baseUrl)
++                ? { max_completion_tokens: 64 }
++                : { max_tokens: selectedModel ? 64 : 1 }),
+               stream: false,
+             },
+       ),
++      ...(selectedModel && { redirect: "error" }),
+       signal: AbortSignal.timeout(PROBE_TIMEOUT_MS),
+     });
++    if (res.ok && selectedModel && !useResponses) {
++      const data: unknown = await res.json().catch(() => null);
++      if (!chatCompletion.safeParse(data).success) {
++        return {
++          ok: false,
++          status: res.status,
++          resolved_url: url,
++          error_class: "invalid_response",
++        };
++      }
++      return { ok: true, status: res.status, resolved_url: url };
++    }
+     void res.body?.cancel();
+     if (res.ok) {
+       return { ok: true, status: res.status, resolved_url: url };
+diff --git a/assistant/src/providers/inference/model-discovery.ts b/assistant/src/providers/inference/model-discovery.ts
+index c203b95..0e8cceb 100644
+--- a/assistant/src/providers/inference/model-discovery.ts
++++ b/assistant/src/providers/inference/model-discovery.ts
+@@ -1,7 +1,11 @@
+ import { z } from "zod";
+ 
+ import { firstPartyModelProvider } from "../../api/constants/first-party-models.js";
+-import type { Auth, ConnectionModel } from "./auth.js";
++import type { Auth, ConnectionModel, ProviderRequestFailure } from "./auth.js";
++import {
++  providerFetchFailure,
++  providerHttpFailure,
++} from "./provider-request-failure.js";
+ import { resolveAuth } from "./resolve-auth.js";
+ 
+ const positiveInteger = z.number().int().positive().optional().catch(undefined);
+@@ -49,8 +53,8 @@ const ZAI_MODELS: readonly ConnectionModel[] = [
+ ];
+ 
+ type DiscoveryResult =
+-  | { ok: true; models: ConnectionModel[] }
+-  | { ok: false; message: string };
++  | { ok: true; source: "live" | "preset"; models: ConnectionModel[] }
++  | { ok: false; failure: ProviderRequestFailure; message: string };
+ 
+ export async function discoverConnectionModels(
+   auth: Auth,
+@@ -61,6 +65,7 @@ export async function discoverConnectionModels(
+   if (provider === null || auth.type !== "api_key") {
+     return {
+       ok: false,
++      failure: { code: "request" },
+       message:
+         "Model discovery requires a DeepSeek or Z.ai standard API URL and key.",
+     };
+@@ -70,11 +75,19 @@ export async function discoverConnectionModels(
+   if (!resolved.ok || resolved.resolved.kind !== "header") {
+     return {
+       ok: false,
++      failure: { code: "missing_key" },
+       message: "Save an API key for this connection before discovering models.",
+     };
+   }
+   if (provider === "zai") {
+-    return { ok: true, models: [...ZAI_MODELS] };
++    return {
++      ok: true,
++      source: "preset",
++      models: ZAI_MODELS.map((model) => ({
++        ...model,
++        catalogSource: "preset",
++      })),
++    };
+   }
+ 
+   try {
+@@ -88,6 +101,7 @@ export async function discoverConnectionModels(
+       void response.body?.cancel();
+       return {
+         ok: false,
++        failure: providerHttpFailure(response.status),
+         message:
+           "DeepSeek's model list returned HTTP " +
+           response.status +
+@@ -98,6 +112,7 @@ export async function discoverConnectionModels(
+     if (!parsed.success) {
+       return {
+         ok: false,
++        failure: { code: "invalid_response" },
+         message:
+           "DeepSeek returned an invalid or empty model catalog. Enter model IDs manually or try again.",
+       };
+@@ -108,6 +123,7 @@ export async function discoverConnectionModels(
+       models.set(model.id, {
+         id: model.id,
+         displayName: model.name ?? model.id,
++        catalogSource: "live",
+         ...(model.context_window !== undefined && {
+           contextWindowTokens: model.context_window,
+         }),
+@@ -116,10 +132,11 @@ export async function discoverConnectionModels(
+         }),
+       });
+     }
+-    return { ok: true, models: [...models.values()] };
+-  } catch {
++    return { ok: true, source: "live", models: [...models.values()] };
++  } catch (error) {
+     return {
+       ok: false,
++      failure: providerFetchFailure(error),
+       message:
+         "Could not read DeepSeek's model list. Enter model IDs manually or try again.",
+     };
+diff --git a/assistant/src/providers/inference/provider-request-failure.ts b/assistant/src/providers/inference/provider-request-failure.ts
+new file mode 100644
+index 0000000..08d487e
+--- /dev/null
++++ b/assistant/src/providers/inference/provider-request-failure.ts
+@@ -0,0 +1,29 @@
++import type { ProviderRequestFailure } from "./auth.js";
++
++export function providerHttpFailure(status: number): ProviderRequestFailure {
++  switch (status) {
++    case 401:
++      return { code: "authentication", status };
++    case 402:
++      return { code: "billing", status };
++    case 403:
++      return { code: "access", status };
++    case 404:
++      return { code: "not_found", status };
++    case 408:
++      return { code: "timeout", status };
++    case 429:
++      return { code: "rate_limit", status };
++    default:
++      return { code: status >= 500 ? "upstream" : "request", status };
++  }
++}
++
++export function providerFetchFailure(error: unknown): ProviderRequestFailure {
++  return {
++    code:
++      error instanceof Error && error.name === "TimeoutError"
++        ? "timeout"
++        : "network",
++  };
++}
+diff --git a/assistant/src/runtime/routes/__tests__/inference-provider-connection-routes.test.ts b/assistant/src/runtime/routes/__tests__/inference-provider-connection-routes.test.ts
+index ecd3d69..b12730e 100644
+--- a/assistant/src/runtime/routes/__tests__/inference-provider-connection-routes.test.ts
++++ b/assistant/src/runtime/routes/__tests__/inference-provider-connection-routes.test.ts
+@@ -625,23 +625,35 @@ describe("POST inference/provider-connections (create)", () => {
+     ).rejects.toThrow(/belongs to a built-in provider/);
+   });
+ 
+-  test("attaches a failed endpoint_check when the custom base URL is unreachable", async () => {
+-    // Port 1 is never listening, so the probe fails fast with a network error.
+-    const result = (await call(
++  test("records a manual catalog and probes only an explicitly selected model", async () => {
++    const name = "probe-dead-endpoint";
++    const result = await call(
+       findHandler("inference_provider_connections_create"),
+       {
+         body: {
+-          name: "probe-dead-endpoint",
++          name,
+           provider: "openai-compatible",
+           auth: { type: "none" },
+           base_url: "http://127.0.0.1:1",
+           models: [{ id: "my-model" }],
+         },
+       },
+-    )) as { endpoint_check?: { ok: boolean; resolved_url: string } };
+-    expect(result.endpoint_check).toMatchObject({
+-      ok: false,
+-      resolved_url: "http://127.0.0.1:1/chat/completions",
++    );
++    expect(result).toMatchObject({
++      diagnostics: { catalog: { source: "manual" } },
++    });
++    expect(result).not.toHaveProperty("endpoint_check");
++    const tested = await call(
++      findHandler("inference_provider_connections_test_model"),
++      {
++        pathParams: { name },
++        body: { model: "my-model" },
++      },
++    );
++    expect(tested).toMatchObject({
++      diagnostics: {
++        lastModelTest: { modelId: "my-model", failure: { code: "network" } },
++      },
+     });
+   });
+ 
+diff --git a/assistant/src/runtime/routes/inference-provider-connection-routes.ts b/assistant/src/runtime/routes/inference-provider-connection-routes.ts
+index 3c54560..b6d1eae 100644
+--- a/assistant/src/runtime/routes/inference-provider-connection-routes.ts
++++ b/assistant/src/runtime/routes/inference-provider-connection-routes.ts
+@@ -30,6 +30,8 @@ import {
+   ConnectionProviderSchema,
+   deriveAuthForProvider,
+   normalizeConnectionProvider,
++  type ProviderConnection,
++  type ProviderConnectionDiagnostics,
+   ProviderConnectionSchema,
+   PROVIDERS_ALLOWING_CUSTOM_BASE_URL,
+   VALID_CONNECTION_PROVIDERS,
+@@ -48,6 +50,7 @@ import {
+   testInferenceConnection,
+ } from "../../providers/inference/endpoint-probe.js";
+ import { isChatgptPlanCredential } from "../../providers/openai/chatgpt-plan-identifiers.js";
++import { providerHttpFailure } from "../../providers/inference/provider-request-failure.js";
+ import { discoverConnectionModels } from "../../providers/inference/model-discovery.js";
+ import { PROVIDER_CATALOG } from "../../providers/model-catalog.js";
+ import {
+@@ -415,6 +418,10 @@ async function handleCreateConnection({ body = {} }: RouteHandlerArgs) {
+   }
+ 
+   const customFields = await parseCustomProviderFields(body, resolvedProvider);
++  let diagnostics: ProviderConnectionDiagnostics | undefined =
++    resolvedProvider === "openai-compatible"
++      ? { catalog: { source: "manual" } }
++      : undefined;
+   if (
+     resolvedProvider === "openai-compatible" &&
+     !customFields.models?.length &&
+@@ -428,6 +435,7 @@ async function handleCreateConnection({ body = {} }: RouteHandlerArgs) {
+       throw new BadRequestError(discovery.message);
+     }
+     customFields.models = discovery.models;
++    diagnostics = { catalog: successfulCatalog(discovery) };
+   }
+ 
+   // Same event-loop turn as the write: no await separates this check from
+@@ -440,6 +448,7 @@ async function handleCreateConnection({ body = {} }: RouteHandlerArgs) {
+     auth: authResult.data,
+     ...(labelRaw !== undefined ? { label: labelRaw as string | null } : {}),
+     ...customFields,
++    diagnostics,
+   });
+ 
+   if (!result.ok) {
+@@ -466,12 +475,41 @@ async function handleCreateConnection({ body = {} }: RouteHandlerArgs) {
+     throw new BadRequestError("Invalid auth configuration.");
+   }
+ 
+-  const endpointCheck = await testInferenceConnection(result.connection);
++  const endpointCheck =
++    result.connection.provider === "openai-compatible"
++      ? null
++      : await testInferenceConnection(result.connection);
+   return endpointCheck
+     ? { ...result.connection, endpoint_check: endpointCheck }
+     : result.connection;
+ }
+ 
++function successfulCatalog(
++  result: Extract<
++    Awaited<ReturnType<typeof discoverConnectionModels>>,
++    { ok: true }
++  >,
++): ProviderConnectionDiagnostics["catalog"] {
++  const now = Date.now();
++  return {
++    source: result.source,
++    lastAttemptAt: now,
++    ...(result.source === "live" && {
++      lastSuccessAt: now,
++      offeredModelIds: result.models.map((model) => model.id),
++    }),
++  };
++}
++
++function assertConnectionUnchanged(existing: ProviderConnection) {
++  const current = getConnection(getDb(), existing.name);
++  if (!current || JSON.stringify(current) !== JSON.stringify(existing)) {
++    throw new ConflictError(
++      "This connection changed while the request was in progress. Reload it and try again.",
++    );
++  }
++}
++
+ async function handleUpdateConnection({
+   pathParams = {},
+   body = {},
+@@ -561,6 +599,16 @@ async function handleUpdateConnection({
+     );
+   }
+ 
++  const sameCredential =
++    authFingerprint(authResult.data) === authFingerprint(existing.auth);
++  const sameEndpoint =
++    customFields.baseUrl === undefined ||
++    customFields.baseUrl === existing.baseUrl;
++  const previousDiagnostics = sameEndpoint ? existing.diagnostics : null;
++  let diagnostics: ProviderConnectionDiagnostics | undefined =
++    (!sameCredential || body.reset_model_test === true) && previousDiagnostics
++      ? { ...previousDiagnostics, lastModelTest: undefined }
++      : undefined;
+   if (body.discover_models === true) {
+     if (existing.provider !== "openai-compatible") {
+       throw new BadRequestError(
+@@ -572,15 +620,27 @@ async function handleUpdateConnection({
+         ? existing.baseUrl
+         : customFields.baseUrl;
+     const discovery = await discoverConnectionModels(authResult.data, baseUrl);
++    assertConnectionUnchanged(existing);
+     if (!discovery.ok) {
++      if (sameEndpoint && sameCredential) {
++        updateConnection(getDb(), name, {
++          auth: existing.auth,
++          diagnostics: {
++            ...previousDiagnostics,
++            catalog: {
++              ...previousDiagnostics?.catalog,
++              lastAttemptAt: Date.now(),
++              failure: discovery.failure,
++            },
++          },
++        });
++      }
+       throw new BadRequestError(discovery.message);
+     }
+-    const current = getConnection(getDb(), name);
+-    if (!current || JSON.stringify(current) !== JSON.stringify(existing)) {
+-      throw new ConflictError(
+-        "This connection changed during discovery. Reload it and try again.",
+-      );
+-    }
++    diagnostics = {
++      ...(sameCredential && previousDiagnostics),
++      catalog: successfulCatalog(discovery),
++    };
+     // Retain saved IDs on refresh so existing profiles and manual choices
+     // remain selectable. Discovered metadata wins for matching model IDs.
+     const models = new Map(
+@@ -618,6 +678,7 @@ async function handleUpdateConnection({
+       : {}),
+     ...(labelRaw !== undefined ? { label: labelRaw as string | null } : {}),
+     ...customFields,
++    diagnostics,
+   });
+ 
+   if (!result.ok) {
+@@ -637,12 +698,67 @@ async function handleUpdateConnection({
+     throw new BadRequestError("Invalid auth configuration.");
+   }
+ 
+-  const endpointCheck = await testInferenceConnection(result.connection);
++  const endpointCheck =
++    result.connection.provider === "openai-compatible"
++      ? null
++      : await testInferenceConnection(result.connection);
+   return endpointCheck
+     ? { ...result.connection, endpoint_check: endpointCheck }
+     : result.connection;
+ }
+ 
++async function handleTestConnectionModel({
++  pathParams = {},
++  body = {},
++}: RouteHandlerArgs) {
++  const name = pathParams.name ?? "";
++  const modelId = body.model;
++  const connection = getConnection(getDb(), name);
++  if (!connection) {
++    throw new NotFoundError("Provider connection not found.");
++  }
++  if (
++    connection.provider !== "openai-compatible" ||
++    typeof modelId !== "string" ||
++    !connection.models?.some((model) => model.id === modelId)
++  ) {
++    throw new BadRequestError(
++      "Select a saved model on an OpenAI-compatible connection.",
++    );
++  }
++  await parseCustomProviderFields(
++    { base_url: connection.baseUrl },
++    connection.provider,
++  );
++  const result = await testInferenceConnection(connection, fetch, modelId);
++  assertConnectionUnchanged(connection);
++
++  const failure = !result
++    ? { code: "missing_key" as const }
++    : result.ok
++      ? undefined
++      : result.error_class === "http_error" && result.status
++        ? providerHttpFailure(result.status)
++        : {
++            code:
++              result.error_class === "http_error"
++                ? ("request" as const)
++                : (result.error_class ?? "network"),
++          };
++
++  const saved = updateConnection(getDb(), name, {
++    auth: connection.auth,
++    diagnostics: {
++      ...connection.diagnostics,
++      lastModelTest: { modelId, testedAt: Date.now(), failure },
++    },
++  });
++  if (!saved.ok) {
++    throw new ConflictError("Could not save the model test result.");
++  }
++  return saved.connection;
++}
++
+ async function handleDeleteConnection({ pathParams = {} }: RouteHandlerArgs) {
+   const { name } = pathParams;
+   if (!name) {
+@@ -882,6 +998,7 @@ export const ROUTES: RouteDefinition[] = [
+       base_url: z.string().url().nullable().optional(),
+       models: z.array(ConnectionModelSchema).nullable().optional(),
+       discover_models: z.boolean().optional(),
++      reset_model_test: z.boolean().optional(),
+     }),
+     responseBody: savedConnectionResponseSchema,
+     additionalResponses: {
+@@ -893,6 +1010,28 @@ export const ROUTES: RouteDefinition[] = [
+     },
+     handler: handleUpdateConnection,
+   },
++  {
++    operationId: "inference_provider_connections_test_model",
++    endpoint: "inference/provider-connections/:name/test-model",
++    method: "POST",
++    policy: {
++      requiredScopes: ["settings.write"],
++      allowedPrincipalTypes: ACTOR_PRINCIPALS,
++    },
++    summary: "Test a saved provider model",
++    description:
++      "Send a small chat request to the selected model and record the result.",
++    tags: ["inference"],
++    pathParams: [{ name: "name", description: "Connection name" }],
++    requestBody: z.object({ model: z.string().min(1) }),
++    responseBody: providerConnectionResponseSchema,
++    additionalResponses: {
++      "400": { description: "Model cannot be tested on this connection" },
++      "404": { description: "Connection not found" },
++      "409": { description: "Connection changed during the test" },
++    },
++    handler: handleTestConnectionModel,
++  },
+   {
+     operationId: "inference_provider_connections_delete",
+     endpoint: "inference/provider-connections/:name",
+diff --git a/clients/web/src/domains/settings/ai/profile-advanced-params.tsx b/clients/web/src/domains/settings/ai/profile-advanced-params.tsx
+index 61953b9..fc4b4b4 100644
+--- a/clients/web/src/domains/settings/ai/profile-advanced-params.tsx
++++ b/clients/web/src/domains/settings/ai/profile-advanced-params.tsx
+@@ -65,6 +65,7 @@ interface ProfileAdvancedParamsProps {
+     maxOutputTokens?: number;
+     contextWindowTokens?: number;
+     contextIncludesOutput?: boolean;
++    catalogMissing?: boolean;
+   } | null;
+   /**
+    * Resolved `llm.default.maxTokens` from the loaded config — the output
+@@ -320,6 +321,28 @@ export function ProfileAdvancedParams({
+     // a spacing wrapper the fragment stacked these blocks flush against each
+     // other (and against the disclosure edges).
+     <div className="space-y-4">
++      {selectedModel?.catalogMissing && (
++        <p role="status" className="text-body-small-default">
++          {t("providerCatalog.noLongerListed")}
++        </p>
++      )}
++      {selectedModel &&
++        (visibility.maxTokens || visibility.contextWindow) &&
++        (selectedModel.contextWindowTokens !== undefined ||
++          selectedModel.maxOutputTokens !== undefined) && (
++          <p className="text-body-small-default text-[var(--content-tertiary)]">
++            {t("providerCatalog.profileLimits", {
++              contextTokens:
++                selectedModel.contextWindowTokens === undefined
++                  ? t("providerCatalog.unknownLimit")
++                  : formatCompactTokens(selectedModel.contextWindowTokens),
++              outputTokens:
++                selectedModel.maxOutputTokens === undefined
++                  ? t("providerCatalog.unknownLimit")
++                  : formatCompactTokens(selectedModel.maxOutputTokens),
++            })}
++          </p>
++        )}
+       {visibility.maxTokens && (
+         <TokenBudgetField
+           label={t("profileAdvancedParams.maxOutputTokensLabel")}
+diff --git a/clients/web/src/domains/settings/ai/provider-catalog-meta.ts b/clients/web/src/domains/settings/ai/provider-catalog-meta.ts
+new file mode 100644
+index 0000000..e2d5ed3
+--- /dev/null
++++ b/clients/web/src/domains/settings/ai/provider-catalog-meta.ts
+@@ -0,0 +1,20 @@
++import type {
++  ConnectionModel,
++  ProviderConnection,
++} from "@/generated/daemon/types.gen";
++
++export function catalogSourceKey(connection: ProviderConnection) {
++  const source = connection.diagnostics?.catalog?.source ?? "saved";
++  return `providerCatalog.source.${source}` as const;
++}
++
++export function unavailableCatalogModel(
++  connection: ProviderConnection,
++  model: ConnectionModel,
++) {
++  return (
++    model.catalogSource === "live" &&
++    connection.diagnostics?.catalog?.offeredModelIds?.includes(model.id) ===
++      false
++  );
++}
+diff --git a/clients/web/src/domains/settings/ai/provider-catalog-panel.tsx b/clients/web/src/domains/settings/ai/provider-catalog-panel.tsx
+new file mode 100644
+index 0000000..379d699
+--- /dev/null
++++ b/clients/web/src/domains/settings/ai/provider-catalog-panel.tsx
+@@ -0,0 +1,356 @@
++import { useState } from "react";
++import { useQueryClient } from "@tanstack/react-query";
++
++import { firstPartyModelProvider } from "@vellumai/assistant-api";
++import { Button } from "@vellumai/design-library/components/button";
++import { Input } from "@vellumai/design-library/components/input";
++import { Select } from "@vellumai/design-library/components/select";
++
++import {
++  catalogSourceKey,
++  unavailableCatalogModel,
++} from "@/domains/settings/ai/provider-catalog-meta";
++import { inferenceProviderconnectionsGetQueryKey } from "@/generated/daemon/@tanstack/react-query.gen";
++import {
++  inferenceProviderconnectionsByNamePatch,
++  inferenceProviderconnectionsByNameTestmodelPost,
++} from "@/generated/daemon/sdk.gen";
++import type {
++  ConnectionModel,
++  ProviderConnection,
++} from "@/generated/daemon/types.gen";
++import { useTranslation } from "@/i18n";
++
++type CatalogAction = "refresh" | "test" | "limits";
++
++interface ProviderCatalogPanelProps {
++  assistantId: string;
++  connection: ProviderConnection;
++  hasUnsavedChanges: boolean;
++  onPendingChange: (pending: boolean) => void;
++}
++
++export function ProviderCatalogPanel({
++  assistantId,
++  connection,
++  hasUnsavedChanges,
++  onPendingChange,
++}: ProviderCatalogPanelProps) {
++  const { t, i18n } = useTranslation("settings");
++  const queryClient = useQueryClient();
++  const [selection, setSelection] = useState("");
++  const [busy, setBusy] = useState<CatalogAction | null>(null);
++  const [problem, setProblem] = useState<CatalogAction | null>(null);
++  const models = connection.models ?? [];
++  const selected = models.find((model) => model.id === selection) ?? models[0];
++  const catalog = connection.diagnostics?.catalog;
++  const lastTest = connection.diagnostics?.lastModelTest;
++  const canRefresh =
++    connection.auth.type === "api_key" &&
++    firstPartyModelProvider(connection.baseUrl) !== null;
++  const path = { assistant_id: assistantId, name: connection.name };
++  const listKey = inferenceProviderconnectionsGetQueryKey({
++    path: { assistant_id: assistantId },
++  });
++  const date = new Intl.DateTimeFormat(i18n.language, {
++    dateStyle: "medium",
++    timeStyle: "short",
++  });
++  const number = new Intl.NumberFormat(i18n.language);
++
++  async function run(
++    action: CatalogAction,
++    request: () => Promise<{ data?: ProviderConnection; response?: Response }>,
++  ) {
++    if (busy || hasUnsavedChanges) {
++      return;
++    }
++    setBusy(action);
++    setProblem(null);
++    onPendingChange(true);
++    try {
++      const result = await request();
++      if (result.response?.ok && result.data) {
++        const updated = result.data;
++        queryClient.setQueryData<{ connections: ProviderConnection[] }>(
++          listKey,
++          (current) =>
++            current && {
++              ...current,
++              connections: current.connections.map((item) =>
++                item.name === updated.name ? updated : item,
++              ),
++            },
++        );
++      } else if (action !== "refresh" || result.response?.status !== 400) {
++        setProblem(action);
++      }
++      await queryClient.invalidateQueries({ queryKey: listKey });
++    } catch {
++      setProblem(action);
++    } finally {
++      setBusy(null);
++      onPendingChange(false);
++    }
++  }
++
++  function saveLimits(model: ConnectionModel) {
++    void run("limits", () =>
++      inferenceProviderconnectionsByNamePatch({
++        path,
++        body: {
++          models: models.map((entry) =>
++            entry.id === model.id ? model : entry,
++          ),
++        },
++      }),
++    );
++  }
++
++  const disabled = hasUnsavedChanges || busy !== null;
++  const selectedTest =
++    selected && lastTest?.modelId === selected.id ? lastTest : undefined;
++
++  return (
++    <section className="space-y-3 rounded-lg border border-[var(--border-primary)] p-3">
++      <div className="flex flex-wrap items-center justify-between gap-2">
++        <h3 className="text-body-small-strong">
++          {t(catalogSourceKey(connection))}
++        </h3>
++        {canRefresh && (
++          <Button
++            variant="outlined"
++            size="compact"
++            disabled={disabled}
++            onClick={() =>
++              void run("refresh", () =>
++                inferenceProviderconnectionsByNamePatch({
++                  path,
++                  body: { discover_models: true },
++                }),
++              )
++            }
++          >
++            {t(
++              busy === "refresh"
++                ? "providerCatalog.refreshing"
++                : "providerCatalog.refresh",
++            )}
++          </Button>
++        )}
++      </div>
++      {catalog?.lastSuccessAt !== undefined && (
++        <p className="text-body-small-default text-[var(--content-tertiary)]">
++          {t("providerCatalog.lastSuccess", {
++            value: date.format(catalog.lastSuccessAt),
++          })}
++        </p>
++      )}
++      {catalog?.source === "preset" && (
++        <a
++          className="text-body-small-default underline"
++          href="https://docs.z.ai/guides/overview/overview"
++          target="_blank"
++          rel="noreferrer"
++        >
++          {t("providerCatalog.specifications")}
++        </a>
++      )}
++      {catalog?.failure && (
++        <p
++          role="status"
++          className="text-body-small-default text-[var(--system-negative-strong)]"
++        >
++          {t("providerCatalog.refreshFailed", {
++            reason: t(
++              `providerCatalog.failure.${catalog.failure.code}` as const,
++            ),
++          })}{" "}
++          {t("providerCatalog.savedStillAvailable")}
++          {catalog.lastAttemptAt !== undefined && (
++            <>
++              {" "}
++              {t("providerCatalog.lastAttempt", {
++                value: date.format(catalog.lastAttemptAt),
++              })}
++            </>
++          )}
++        </p>
++      )}
++      {problem && (
++        <p
++          role="status"
++          className="text-body-small-default text-[var(--system-negative-strong)]"
++        >
++          {t(
++            problem === "test"
++              ? "providerCatalog.testRequestFailed"
++              : problem === "limits"
++                ? "providerCatalog.limitsSaveFailed"
++                : "providerCatalog.refreshRequestFailed",
++          )}
++        </p>
++      )}
++      {selected && (
++        <>
++          <Select
++            aria-label={t("providerCatalog.selectModel")}
++            value={selected.id}
++            onChange={setSelection}
++            options={models.map((model) => ({
++              value: model.id,
++              label: model.displayName ?? model.id,
++            }))}
++          />
++          {selected.catalogSource ? (
++            <dl className="grid grid-cols-2 gap-2 text-body-small-default">
++              <div>
++                <dt>{t("providerCatalog.totalContext")}</dt>
++                <dd>
++                  {selected.contextWindowTokens === undefined
++                    ? t("providerCatalog.unknownLimit")
++                    : number.format(selected.contextWindowTokens)}
++                </dd>
++              </div>
++              <div>
++                <dt>{t("providerCatalog.outputLimit")}</dt>
++                <dd>
++                  {selected.maxOutputTokens === undefined
++                    ? t("providerCatalog.unknownLimit")
++                    : number.format(selected.maxOutputTokens)}
++                </dd>
++              </div>
++            </dl>
++          ) : (
++            <ManualModelLimits
++              key={
++                selected.id +
++                ":" +
++                selected.contextWindowTokens +
++                ":" +
++                selected.maxOutputTokens
++              }
++              model={selected}
++              disabled={disabled}
++              onSave={saveLimits}
++            />
++          )}
++          {unavailableCatalogModel(connection, selected) && (
++            <p role="status" className="text-body-small-default">
++              {t("providerCatalog.noLongerListed")}
++            </p>
++          )}
++          <Button
++            variant="outlined"
++            size="compact"
++            disabled={disabled}
++            onClick={() =>
++              void run("test", () =>
++                inferenceProviderconnectionsByNameTestmodelPost({
++                  path,
++                  body: { model: selected.id },
++                }),
++              )
++            }
++          >
++            {t(
++              busy === "test"
++                ? "providerCatalog.testing"
++                : "providerCatalog.testModel",
++            )}
++          </Button>
++          <p className="text-body-small-default text-[var(--content-tertiary)]">
++            {t("providerCatalog.testHint")}
++          </p>
++          {selectedTest && (
++            <p role="status" className="text-body-small-default">
++              {selectedTest.failure
++                ? t("providerCatalog.testFailed", {
++                    value: date.format(selectedTest.testedAt),
++                    reason: t(
++                      `providerCatalog.failure.${selectedTest.failure.code}` as const,
++                    ),
++                  })
++                : t("providerCatalog.testPassed", {
++                    value: date.format(selectedTest.testedAt),
++                  })}
++            </p>
++          )}
++        </>
++      )}
++      {hasUnsavedChanges && (
++        <p className="text-body-small-default text-[var(--content-tertiary)]">
++          {t("providerCatalog.unsavedEdits")}
++        </p>
++      )}
++    </section>
++  );
++}
++
++function ManualModelLimits({
++  model,
++  disabled,
++  onSave,
++}: {
++  model: ConnectionModel;
++  disabled: boolean;
++  onSave: (model: ConnectionModel) => void;
++}) {
++  const { t } = useTranslation("settings");
++  const initialContext = String(model.contextWindowTokens ?? "");
++  const initialOutput = String(model.maxOutputTokens ?? "");
++  const [context, setContext] = useState(initialContext);
++  const [output, setOutput] = useState(initialOutput);
++  const dirty = context !== initialContext || output !== initialOutput;
++  const valid = [context, output].every(
++    (value) =>
++      value === "" ||
++      (Number.isSafeInteger(Number(value)) && Number(value) > 0),
++  );
++  return (
++    <div className="space-y-2">
++      <div className="grid grid-cols-2 gap-2">
++        <label className="text-body-small-default">
++          {t("providerCatalog.totalContext")}
++          <Input
++            type="number"
++            min={1}
++            step={1}
++            value={context}
++            placeholder={t("providerCatalog.unknownLimit")}
++            disabled={disabled}
++            onChange={(event) => setContext(event.target.value)}
++          />
++        </label>
++        <label className="text-body-small-default">
++          {t("providerCatalog.outputLimit")}
++          <Input
++            type="number"
++            min={1}
++            step={1}
++            value={output}
++            placeholder={t("providerCatalog.unknownLimit")}
++            disabled={disabled}
++            onChange={(event) => setOutput(event.target.value)}
++          />
++        </label>
++      </div>
++      {dirty && (
++        <Button
++          variant="outlined"
++          size="compact"
++          disabled={disabled || !valid}
++          onClick={() =>
++            onSave({
++              ...model,
++              contextWindowTokens: context === "" ? undefined : Number(context),
++              maxOutputTokens: output === "" ? undefined : Number(output),
++            })
++          }
++        >
++          {t("providerCatalog.saveLimits")}
++        </Button>
++      )}
++    </div>
++  );
++}
+diff --git a/clients/web/src/domains/settings/ai/provider-editor-content.tsx b/clients/web/src/domains/settings/ai/provider-editor-content.tsx
+index 8e014ff..2f82f2e 100644
+--- a/clients/web/src/domains/settings/ai/provider-editor-content.tsx
++++ b/clients/web/src/domains/settings/ai/provider-editor-content.tsx
+@@ -2,7 +2,6 @@ import { useEffect, useMemo, useState } from "react";
+ import { createPortal } from "react-dom";
+ 
+ import { useQueryClient } from "@tanstack/react-query";
+-import { firstPartyModelProvider } from "@vellumai/assistant-api";
+ import { Button } from "@vellumai/design-library/components/button";
+ import { Input } from "@vellumai/design-library/components/input";
+ import { Modal } from "@vellumai/design-library/components/modal";
+@@ -30,6 +29,7 @@ import {
+   CUSTOM_PROVIDER_NAME_ERRORS,
+   customProviderNameConflict,
+ } from "@/domains/settings/ai/custom-provider-names";
++import { ProviderCatalogPanel } from "@/domains/settings/ai/provider-catalog-panel";
+ import { ProviderCreateForm } from "@/domains/settings/ai/provider-create-form";
+ import { ProviderEditorApiKeySection } from "@/domains/settings/ai/provider-editor-api-key-section";
+ import {
+@@ -114,10 +114,7 @@ export function ProviderEditorContent({
+   const isOpenAICompatible = provider === "openai-compatible";
+   const allowsCustomBaseUrl = providerAllowsCustomBaseUrl(provider);
+   const persistsConnectionModels = providerPersistsConnectionModels(provider);
+-  const canDiscoverModels =
+-    isOpenAICompatible &&
+-    authType === "api_key" &&
+-    firstPartyModelProvider(baseUrl.trim()) !== null;
++  const [catalogBusy, setCatalogBusy] = useState(false);
+ 
+   const [apiKeyValue, setApiKeyValue] = useState("");
+   const [isSavingKey, setIsSavingKey] = useState(false);
+@@ -150,25 +147,28 @@ export function ProviderEditorContent({
+     enabled: needsCredentialsList,
+   });
+ 
+-  // Reset form when connection prop changes (e.g. switching between edit
+-  // targets).
++  const savedModelIds =
++    connection?.models?.map((model) => model.id).join(", ") ?? "";
++  const savedLabel = connection?.label ?? "";
++  const savedBaseUrl = connection?.baseUrl ?? "";
++  const savedAuth = connection?.auth;
++
++  // Reset editable fields when their saved values change. Diagnostic-only
++  // updates leave the open form's drafts alone.
+   useEffect(() => {
+-    const effectiveProvider = connection?.provider ?? "anthropic";
+-    setLabel(connection?.label ?? "");
+-    if (connection?.auth.type === "api_key") {
+-      setCredential(connection.auth.credential);
+-    } else if (!connection) {
+-      setCredential(`credential/${effectiveProvider}/api_key`);
++    setLabel(savedLabel);
++    if (savedAuth?.type === "api_key") {
++      setCredential(savedAuth.credential);
++    } else if (!savedAuth) {
++      setCredential(`credential/${provider}/api_key`);
+     } else {
+       setCredential("");
+     }
+     setError(null);
+ 
+     // Reset openai-compatible fields
+-    setBaseUrl(connection?.baseUrl ?? "");
+-    setConnectionModels(
+-      connection?.models ? connection.models.map((m) => m.id).join(", ") : "",
+-    );
++    setBaseUrl(savedBaseUrl);
++    setConnectionModels(savedModelIds);
+ 
+     // Reset credential UI state. TQ queries auto-refetch when their keys
+     // change (credential ref updates above trigger new query keys).
+@@ -176,7 +176,7 @@ export function ProviderEditorContent({
+     // newCredentialName) resets automatically on unmount/remount.
+     setApiKeyValue("");
+     setIsSavingKey(false);
+-  }, [connection]);
++  }, [name, provider, savedAuth, savedBaseUrl, savedLabel, savedModelIds]);
+ 
+   // Only edit reaches this component's own Save. The internal provider name
+   // remains fixed, so a non-empty value is the only save gate.
+@@ -191,7 +191,15 @@ export function ProviderEditorContent({
+       : null;
+   const canSave = name.trim().length > 0 && nameConflict === null;
+ 
+-  async function handleSave(discoverModels = false) {
++  const hasUnsavedChanges =
++    labelChanged ||
++    baseUrl.trim() !== savedBaseUrl ||
++    connectionModels.trim() !== savedModelIds ||
++    apiKeyValue.trim().length > 0 ||
++    (savedAuth?.type === "api_key" &&
++      credential.trim() !== savedAuth.credential);
++
++  async function handleSave() {
+     if (!canSave) {
+       return;
+     }
+@@ -266,22 +274,21 @@ export function ProviderEditorContent({
+         ...(allowsCustomBaseUrl && {
+           base_url: baseUrl.trim() || null,
+         }),
+-        ...(discoverModels && { discover_models: true }),
+-        ...(persistsConnectionModels &&
+-          !discoverModels && {
+-            models: connectionModels.trim()
+-              ? connectionModels
+-                  .split(",")
+-                  .map((id) => id.trim())
+-                  .filter(Boolean)
+-                  .map(
+-                    (id) =>
+-                      (baseUrl.trim() === connection?.baseUrl
+-                        ? connection?.models?.find((model) => model.id === id)
+-                        : undefined) ?? { id },
+-                  )
+-              : null,
+-          }),
++        ...(apiKeyValue.trim() && { reset_model_test: true }),
++        ...(persistsConnectionModels && {
++          models: connectionModels.trim()
++            ? connectionModels
++                .split(",")
++                .map((id) => id.trim())
++                .filter(Boolean)
++                .map(
++                  (id) =>
++                    (baseUrl.trim() === connection?.baseUrl
++                      ? connection?.models?.find((model) => model.id === id)
++                      : undefined) ?? { id },
++                )
++            : null,
++        }),
+       };
+       const {
+         data: updated,
+@@ -442,18 +449,19 @@ export function ProviderEditorContent({
+             >
+               {t("providerEditorContent.modelsHint")}
+             </Typography>
+-            {canDiscoverModels && (
+-              <Button
+-                variant="outlined"
+-                disabled={!canSave || saving || isSavingKey}
+-                onClick={() => void handleSave(true)}
+-              >
+-                {t("providerEditorContent.discoverModels")}
+-              </Button>
+-            )}
+           </div>
+         )}
+ 
++        {connection && isOpenAICompatible && (
++          <ProviderCatalogPanel
++            key={connection.name}
++            assistantId={assistantId}
++            connection={connection}
++            hasUnsavedChanges={hasUnsavedChanges || saving || isSavingKey}
++            onPendingChange={setCatalogBusy}
++          />
++        )}
++
+         {/* API Key + Advanced disclosure — only shown for api_key auth */}
+         {authType === "api_key" && (
+           <ProviderEditorApiKeySection
+@@ -494,7 +502,7 @@ export function ProviderEditorContent({
+       </Button>
+       <Button
+         variant="primary"
+-        disabled={!canSave || saving || isSavingKey}
++        disabled={!canSave || saving || isSavingKey || catalogBusy}
+         onClick={() => void handleSave()}
+       >
+         {saving
+diff --git a/clients/web/src/domains/settings/ai/provider-row.tsx b/clients/web/src/domains/settings/ai/provider-row.tsx
+index 3eeef9c..cdcdb27 100644
+--- a/clients/web/src/domains/settings/ai/provider-row.tsx
++++ b/clients/web/src/domains/settings/ai/provider-row.tsx
+@@ -6,6 +6,7 @@ import { ListRow } from "@vellumai/design-library/components/list-row";
+ import { Menu } from "@vellumai/design-library/components/menu";
+ import { Tag } from "@vellumai/design-library/components/tag";
+ 
++import { catalogSourceKey } from "@/domains/settings/ai/provider-catalog-meta";
+ import { providerConnectionDisplayName } from "@/domains/settings/ai/provider-editor-constants";
+ import {
+   isDefaultProviderId,
+@@ -47,11 +48,29 @@ export function ProviderRow({
+   onSetDefault,
+   onDelete,
+ }: ProviderRowProps) {
+-  const { t } = useTranslation("settings");
++  const { t, i18n } = useTranslation("settings");
+   const isManaged = connection.isManaged ?? false;
+   const displayName = providerConnectionDisplayName(connection);
+   const eligibleForDefault = isDefaultProviderId(connection.provider);
+-  const meta = providerRowMeta(connection);
++  const catalog = connection.diagnostics?.catalog;
++  const meta = [providerRowMeta(connection)];
++  if (connection.provider === "openai-compatible") {
++    meta.push(t(catalogSourceKey(connection)));
++    if (catalog?.lastSuccessAt !== undefined) {
++      const date = new Intl.DateTimeFormat(i18n.language, {
++        dateStyle: "short",
++        timeStyle: "short",
++      });
++      meta.push(
++        t("providerCatalog.lastSuccess", {
++          value: date.format(catalog.lastSuccessAt),
++        }),
++      );
++    }
++    if (catalog?.failure) {
++      meta.push(t("providerCatalog.refreshFailedShort"));
++    }
++  }
+ 
+   const showSetDefault =
+     supportsDefaultProvider && !isDefault && eligibleForDefault;
+@@ -64,7 +83,7 @@ export function ProviderRow({
+   return (
+     <ListRow
+       title={displayName}
+-      subtitle={meta.length > 0 ? meta : undefined}
++      subtitle={meta.filter(Boolean).join(" · ") || undefined}
+       onClick={onOpen}
+       showChevron={false}
+       selected={selected}
+@@ -77,10 +96,7 @@ export function ProviderRow({
+       trailing={
+         <>
+           {isManaged ? (
+-            <Tag
+-              tone="neutral"
+-              title={t("providerRow.managedTagTitle")}
+-            >
++            <Tag tone="neutral" title={t("providerRow.managedTagTitle")}>
+               {t("providerRow.managedTag")}
+             </Tag>
+           ) : null}
+@@ -118,7 +134,10 @@ export function ProviderRow({
+                   </Menu.Item>
+                 ) : null}
+                 {showSetDefault ? (
+-                  <Menu.Item disabled={isSettingDefault} onSelect={onSetDefault}>
++                  <Menu.Item
++                    disabled={isSettingDefault}
++                    onSelect={onSetDefault}
++                  >
+                     {t("providerRow.setAsDefault")}
+                   </Menu.Item>
+                 ) : null}
+diff --git a/clients/web/src/domains/settings/ai/use-profile-editor.ts b/clients/web/src/domains/settings/ai/use-profile-editor.ts
+index 89bc4aa..adf750e 100644
+--- a/clients/web/src/domains/settings/ai/use-profile-editor.ts
++++ b/clients/web/src/domains/settings/ai/use-profile-editor.ts
+@@ -24,6 +24,7 @@ import {
+   VELLUM_CONNECTION_PROVIDER,
+ } from "@/domains/settings/ai/constants";
+ import { resolveModelDisplayName } from "@/assistant/model-display";
++import { unavailableCatalogModel } from "@/domains/settings/ai/provider-catalog-meta";
+ import { connectionServesProvider } from "@/domains/settings/ai/provider-availability";
+ import { CONNECTION_PROVIDERS } from "@/domains/settings/ai/provider-editor-constants";
+ import {
+@@ -72,6 +73,7 @@ import { badRequestMessage } from "@/utils/api-errors";
+ type SelectedModel = Pick<LlmCatalogModel, "id" | "displayName"> &
+   Partial<Pick<LlmCatalogModel, "contextWindowTokens" | "maxOutputTokens">> & {
+     contextIncludesOutput?: boolean;
++    catalogMissing?: boolean;
+   };
+ 
+ function maxTokensBudgetError(
+@@ -421,17 +423,14 @@ export function useProfileEditor({
+       const entry = connection?.models?.find(
+         (candidate) => candidate.id === nativeModel,
+       );
+-      if (
+-        entry &&
+-        (entry.contextWindowTokens !== undefined ||
+-          entry.maxOutputTokens !== undefined)
+-      ) {
++      if (connection && entry) {
+         return {
+           id: entry.id,
+           displayName: entry.displayName ?? entry.id,
+           contextWindowTokens: entry.contextWindowTokens,
+           maxOutputTokens: entry.maxOutputTokens,
+           contextIncludesOutput: entry.contextWindowTokens !== undefined,
++          catalogMissing: unavailableCatalogModel(connection, entry),
+         };
+       }
+     }
+diff --git a/clients/web/src/i18n/locales/en/settings.json b/clients/web/src/i18n/locales/en/settings.json
+index 8b2ee12..82adb3b 100644
+--- a/clients/web/src/i18n/locales/en/settings.json
++++ b/clients/web/src/i18n/locales/en/settings.json
+@@ -1692,6 +1692,51 @@
+     "newCredentialPlaceholder": "e.g. team-key",
+     "use": "Use"
+   },
++  "providerCatalog": {
++    "source": {
++      "live": "Live catalog",
++      "preset": "Published preset",
++      "manual": "Manual models",
++      "saved": "Saved models"
++    },
++    "lastSuccess": "Last refreshed {{value}}",
++    "refresh": "Refresh models",
++    "refreshing": "Refreshing…",
++    "refreshFailed": "Model refresh failed. {{reason}}",
++    "refreshFailedShort": "Refresh failed",
++    "lastAttempt": "Last attempted {{value}}.",
++    "refreshRequestFailed": "Could not refresh models. Try again.",
++    "savedStillAvailable": "Your saved models are still available.",
++    "selectModel": "Select a model",
++    "specifications": "Z.ai model specifications",
++    "totalContext": "Total context tokens",
++    "outputLimit": "Maximum output tokens",
++    "unknownLimit": "Unknown",
++    "saveLimits": "Save model limits",
++    "limitsSaveFailed": "Could not save model limits. Try again.",
++    "noLongerListed": "This model is missing from the latest live catalog. Your saved selection is still available.",
++    "testModel": "Test model",
++    "testing": "Testing…",
++    "testHint": "Sends a small inference request that may count toward your provider usage.",
++    "testPassed": "Model test passed on {{value}}.",
++    "testFailed": "Model test failed on {{value}}. {{reason}}",
++    "testRequestFailed": "Could not run the model test. Try again.",
++    "unsavedEdits": "Save your provider edits to refresh models, run a test, or edit limits.",
++    "profileLimits": "Model limits: {{contextTokens}} total context tokens and {{outputTokens}} maximum output tokens.",
++    "failure": {
++      "missing_key": "Enter or replace the API key.",
++      "authentication": "The provider rejected the API key. Check or replace it.",
++      "access": "The provider denied access. Check the account or model permissions.",
++      "billing": "The provider reported a billing issue. Check the account balance.",
++      "rate_limit": "The provider reported a rate or quota limit. Check usage or retry later.",
++      "not_found": "The provider could not find the endpoint or model. Check the URL and model ID.",
++      "upstream": "The provider is unavailable. Try again later.",
++      "invalid_response": "The endpoint returned an unexpected response. Check the base URL.",
++      "timeout": "The endpoint took too long to respond. Try again.",
++      "network": "The endpoint could not be reached. Check the URL and network.",
++      "request": "The provider rejected the request. Check the endpoint and settings."
++    }
++  },
+   "providerEditorContent": {
+     "apiKeyPlaceholder": "Enter your API key",
+     "baseUrlHintOllama": "Leave blank to use the local Ollama default, or enter a remote or non-default host.",
+@@ -1710,7 +1755,6 @@
+     "failedSaveApiKey": "Failed to save API key. Please try again.",
+     "failedSaveProvider": "Failed to save provider. Please try again.",
+     "modelsHint": "Comma-separated model identifiers exposed by your endpoint.",
+-    "discoverModels": "Save and discover models",
+     "modelsLabel": "Models",
+     "modelsPlaceholder": "model-1, model-2",
+     "nothingToEdit": "Nothing to edit. Close and try again.",

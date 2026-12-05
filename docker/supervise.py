@@ -191,7 +191,8 @@ def launch_ingress():
 def wait_for_ready(agent, initial):
     report("HATCHING" if initial else "STARTING")
     launch(agent, initial)
-    deadline = time.monotonic() + 125
+    startup_timeout = 125
+    deadline = time.monotonic() + startup_timeout
     while not stopping and time.monotonic() < deadline:
         reap_children()
         if initial and not setup_active() and not SEAL.exists():
@@ -199,6 +200,8 @@ def wait_for_ready(agent, initial):
         if backend_ready():
             if initial and not SEAL.exists():
                 report("HATCHING_READY")
+                # Interactive hatch can wait on catalog selection while services are ready.
+                deadline = time.monotonic() + startup_timeout
             else:
                 identity(agent, deep=True)
                 launch_ingress()
