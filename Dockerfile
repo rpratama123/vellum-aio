@@ -29,7 +29,8 @@ RUN git apply /tmp/vellum-patches/firefox-request-body.patch && \
     git apply /tmp/vellum-patches/chatgpt-plan-discovery.patch && \
     git apply /tmp/vellum-patches/first-party-model-discovery.patch && \
     git apply /tmp/vellum-patches/provider-catalog-status.patch && \
-    git apply /tmp/vellum-patches/anthropic-catalog-usage-pricing.patch
+    git apply /tmp/vellum-patches/anthropic-catalog-usage-pricing.patch && \
+    git apply /tmp/vellum-patches/groq-prompt-cache.patch
 WORKDIR /opt/vellum/assistant
 RUN ln -s bun /usr/local/bin/bunx && bun run generate:openapi
 WORKDIR /opt/vellum/clients/web

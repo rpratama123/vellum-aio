@@ -1,0 +1,70 @@
+diff --git a/assistant/src/providers/openai/__tests__/chat-completions-provider-reasoning.test.ts b/assistant/src/providers/openai/__tests__/chat-completions-provider-reasoning.test.ts
+index 179d8b2..95f6205 100644
+--- a/assistant/src/providers/openai/__tests__/chat-completions-provider-reasoning.test.ts
++++ b/assistant/src/providers/openai/__tests__/chat-completions-provider-reasoning.test.ts
+@@ -64,6 +64,7 @@ function stubProvider(
+   // Swap the SDK client for a stub whose chat.completions.create returns our
+   // canned async iterable.
+   (provider as unknown as { client: unknown }).client = {
++    baseURL: options?.baseURL,
+     chat: {
+       completions: {
+         create: async (params: unknown) => {
+@@ -1439,6 +1440,36 @@ describe("unknown assistant reasoning field rejection fallback", () => {
+   });
+ });
+
++describe("OpenAIChatCompletionsProvider prompt cache key", () => {
++  test.each([
++    ["https://api.groq.com/openai/v1", false],
++    ["https://bridge.example/v1", true],
++  ] as const)(
++    "sends the key to %s only when supported",
++    async (baseURL, sendsKey) => {
++      const { provider, requests } = stubProvider(
++        [{ choices: [{ delta: { content: "OK" }, finish_reason: "stop" }] }],
++        { baseURL, providerName: "openai-compatible" },
++      );
++
++      await provider.sendMessage(
++        [{ role: "user", content: [{ type: "text", text: "hi" }] }],
++        { config: { promptCacheKey: "test-conversation" } },
++      );
++
++      expect(requests).toHaveLength(1);
++      if (sendsKey) {
++        expect(requests[0]).toHaveProperty(
++          "prompt_cache_key",
++          "test-conversation",
++        );
++      } else {
++        expect(requests[0]).not.toHaveProperty("prompt_cache_key");
++      }
++    },
++  );
++});
++
+ describe("OpenAIChatCompletionsProvider cache usage parsing", () => {
+   test("maps prompt_tokens_details cache fields into usage", async () => {
+     // prompt_tokens is the inclusive total; the cached subset surfaces as
+diff --git a/assistant/src/providers/openai/chat-completions-provider.ts b/assistant/src/providers/openai/chat-completions-provider.ts
+index a0fafe0..25ae241 100644
+--- a/assistant/src/providers/openai/chat-completions-provider.ts
++++ b/assistant/src/providers/openai/chat-completions-provider.ts
+@@ -987,9 +987,13 @@ export class OpenAIChatCompletionsProvider implements Provider {
+
+       // Per-conversation prompt-cache key (OpenAI Chat Completions
+       // `prompt_cache_key`). `RetryProvider` stamps it from the durable
+-      // conversation id for providers in PROMPT_CACHE_KEY_PROVIDERS; omitted
+-      // from the wire when absent.
++      // conversation id. Groq handles prompt caching automatically and rejects
++      // this field.
+       const promptCacheKey = configObj?.promptCacheKey;
+-      if (typeof promptCacheKey === "string" && promptCacheKey.length > 0) {
++      if (
++        typeof promptCacheKey === "string" &&
++        promptCacheKey.length > 0 &&
++        URL.parse(this.client.baseURL)?.hostname !== "api.groq.com"
++      ) {
+         params.prompt_cache_key = promptCacheKey;
+       }
